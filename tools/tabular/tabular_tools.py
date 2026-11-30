@@ -7,7 +7,7 @@ import time
 from collections import OrderedDict
 from typing import Optional
 
-from sandbox.path_resolver import get_parquet_path, new_artifact_id
+from sandbox.path_resolver import get_parquet_path, get_table_path, new_artifact_id
 from shared.services import DashboardService, FileSystemService, TableArtifactService, VisualizationService
 from tools.ask_user import AskUserMixin
 from tools.reporting.models import ChartSpec
@@ -33,8 +33,22 @@ except Exception:
 logger = logging.getLogger("tools.tabular")
 
 # Bounded mtime-keyed cache for file metadata (row_count, columns, sample_rows)
-_FILE_META_CACHE: OrderedDict[tuple, tuple[int, list, list]] = OrderedDict()
+_FILE_META_CACHE: OrderedDict[tuple, tuple[int, dict, list]] = OrderedDict()
 _FILE_META_CACHE_MAX = 256
+_SAMPLE_CELL_MAX_CHARS = 60
+
+
+def _compact_sample_rows(rows: list[dict]) -> list[dict]:
+    compacted = []
+    for row in rows:
+        out = {}
+        for k, v in row.items():
+            if isinstance(v, str) and len(v) > _SAMPLE_CELL_MAX_CHARS:
+                out[k] = v[:_SAMPLE_CELL_MAX_CHARS - 3].rstrip() + "..."
+            else:
+                out[k] = v
+        compacted.append(out)
+    return compacted
 
 
 class TabularTools(AskUserMixin):
@@ -48,17 +62,13 @@ class TabularTools(AskUserMixin):
     ):
         self.assigned_files = {f.file_id: f for f in assigned_files}
         self.ask_user_source = "tabular_agent"
-        self.con = connect()
+        self._con = None
         self.storage = storage
         self.workspace_id = workspace_id
         self.chat_id = chat_id
         self.root_dir = getattr(storage, "root_dir", None)
         self.reporting = ReportingTools(storage, output_dir=reports_dir) if storage else None
-        self.table_names = {}
-        for file_ref in assigned_files:
-            self.table_names[file_ref.file_id] = register_view(
-                self.con, file_ref.file_id, self.workspace_id, self.root_dir
-            )
+        self.table_names = {f.file_id: get_table_path(f.file_id) for f in assigned_files}
 
         self._sandbox = (
             PythonSandbox(self.root_dir, session_id=self.chat_id, manager=sandbox_manager)
@@ -78,6 +88,24 @@ class TabularTools(AskUserMixin):
         self.dashboard_service = dashboard_service or DashboardService(output_dir=reports_dir)
         self.chart_capacity_checker = chart_capacity_checker
 
+    @property
+    def con(self):
+        if self._con is None:
+            self._con = connect()
+            for file_id in self.assigned_files:
+                self.table_names[file_id] = register_view(
+                    self._con, file_id, self.workspace_id, self.root_dir
+                )
+        return self._con
+
+    @con.setter
+    def con(self, value):
+        self._con = value
+
+    @con.deleter
+    def con(self):
+        self._con = None
+
     def _check_assigned(self, file_id: str) -> None:
         if file_id not in self.assigned_files:
             raise ValueError(f"file_id '{file_id}' is not assigned to this agent")
@@ -90,7 +118,7 @@ class TabularTools(AskUserMixin):
         return '"' + str(name).replace('"', '""') + '"'
 
     def list_allowed_files(self) -> list:
-        """Return metadata (row count, columns, sample rows, queryable table_name) for assigned files."""
+        """Return metadata (row count, typed columns, compact sample rows, table_name) for assigned files."""
         files = []
         for file_id, file_ref in self.assigned_files.items():
             table = self._table(file_id)
@@ -109,11 +137,16 @@ class TabularTools(AskUserMixin):
                 row_count, columns, sample_rows = cached
             else:
                 row_count = self.con.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
-                columns = [d[0] for d in self.con.execute(f"SELECT * FROM {table} LIMIT 0").description]
+                try:
+                    desc_rows = self.con.execute(f"DESCRIBE SELECT * FROM {table}").fetchall()
+                    columns = {r[0]: r[1] for r in desc_rows}
+                except Exception:
+                    columns = {d[0]: "unknown" for d in self.con.execute(f"SELECT * FROM {table} LIMIT 0").description}
                 sample_rows = []
                 try:
-                    sample_df = self.con.execute(f"SELECT * FROM {table} LIMIT 3").df()
-                    sample_rows = json.loads(sample_df.to_json(orient="records", date_format="iso"))
+                    sample_df = self.con.execute(f"SELECT * FROM {table} LIMIT 2").df()
+                    raw_rows = json.loads(sample_df.to_json(orient="records", date_format="iso"))
+                    sample_rows = _compact_sample_rows(raw_rows)
                 except Exception:
                     pass
                 if cache_key is not None:

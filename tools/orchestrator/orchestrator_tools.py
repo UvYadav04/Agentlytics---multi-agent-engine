@@ -71,6 +71,8 @@ class OrchestratorTools(AskUserMixin):
         self.on_event = None
         self.cancel_check = None
         self.ask_user_source = "orchestrator"
+        self.thread_context = None
+        self.on_agent_complete = None
         self._last_transform_script: Optional[str] = None
         self._last_tabular_file_ids: list = []
         self.database_access = None
@@ -163,6 +165,77 @@ class OrchestratorTools(AskUserMixin):
         it mid-run."""
         return self.memory.recall_all()
 
+    @staticmethod
+    def _tabular_artifacts_meta(findings) -> list[dict]:
+        items: list[dict] = []
+        seen: set[str] = set()
+        for chart in getattr(findings, "charts", None) or []:
+            cid = chart.get("chart_id") or chart.get("location")
+            if cid and cid not in seen:
+                seen.add(cid)
+                items.append({"id": cid, "kind": "chart", "title": chart.get("title") or ""})
+        for bundle in getattr(findings, "dashboard_bundles", None) or []:
+            if isinstance(bundle, dict):
+                bid = bundle.get("manifest_path") or bundle.get("title")
+                if bid and bid not in seen:
+                    seen.add(bid)
+                    items.append({"id": bid, "kind": "dashboard", "title": bundle.get("title") or "Live dashboard"})
+        chart_locs = {c.get("location") for c in (getattr(findings, "charts", None) or []) if isinstance(c, dict)}
+        meta_map = getattr(findings, "artifact_metadata", None) or {}
+        for ref in getattr(findings, "artifact_refs", None) or []:
+            if ref in chart_locs or ref in seen:
+                continue
+            seen.add(ref)
+            meta = meta_map.get(ref) or {}
+            cols = meta.get("columns") or []
+            title = f"{meta.get('row_count', '?')} rows" + (f" ({', '.join(cols[:6])})" if cols else "")
+            items.append({"id": ref, "kind": "table", "title": title})
+        return items
+
+    def _record_agent_turn(
+        self,
+        agent_name: str,
+        objective: str,
+        summary: str,
+        files_used: list,
+        created_artifacts: list[dict],
+    ) -> None:
+        if isinstance(self.thread_context, dict):
+            raw_recent = self.thread_context.get("recent_turns")
+            if isinstance(raw_recent, dict):
+                turns_map = raw_recent
+            elif isinstance(raw_recent, list):
+                turns_map = {"orchestrator": list(raw_recent)}
+                self.thread_context["recent_turns"] = turns_map
+            else:
+                turns_map = {}
+                self.thread_context["recent_turns"] = turns_map
+
+            compact_summary = (summary or "").strip()
+            if len(compact_summary) > 360:
+                compact_summary = compact_summary[:357].rstrip() + "..."
+            in_mem_artifacts = [
+                {
+                    "id": a.get("id", ""),
+                    "kind": a.get("kind", "artifact"),
+                    "summary": a.get("summary") or a.get("title") or a.get("kind") or "artifact",
+                }
+                for a in (created_artifacts or [])
+                if a.get("id")
+            ]
+            bucket = turns_map.setdefault(agent_name, [])
+            bucket.append({
+                "query": objective,
+                "summary": compact_summary,
+                "files_used": list(files_used or []),
+                "artifacts_created": in_mem_artifacts,
+            })
+
+        if self.on_agent_complete is not None:
+            self.on_agent_complete(
+                agent_name, objective, summary or "", list(files_used or []), list(created_artifacts or []),
+            )
+
     async def invoke_tabular_agent(
         self,
         objective: str,
@@ -207,8 +280,8 @@ class OrchestratorTools(AskUserMixin):
             )
 
         result = await agent.run(
-            effective_objective, constraints, on_event=self.on_event, cancel_check=self.cancel_check,
-            ask_user=self.ask_user_callback,
+            effective_objective, constraints, on_event=self.on_event, thread_context=self.thread_context,
+            cancel_check=self.cancel_check, ask_user=self.ask_user_callback,
         )
 
         if agent.last_transform_script:
@@ -226,8 +299,13 @@ class OrchestratorTools(AskUserMixin):
                 )
             result.artifact_refs = valid_refs
 
+        files_used = [f.file_id for f in assigned_files]
+        self._record_agent_turn(
+            "tabular", objective, result.summary, files_used, self._tabular_artifacts_meta(result),
+        )
+
         self.result_collector.add_tabular_findings(
-            result, "invoke_tabular_agent", [f.file_id for f in assigned_files],
+            result, "invoke_tabular_agent", files_used,
         )
         self._record_event("tabular", objective, result)
         return result

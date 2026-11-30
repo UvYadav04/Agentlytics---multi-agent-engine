@@ -21,20 +21,32 @@ def _format_artifact(art) -> str:
     return str(art)
 
 
-def thread_context_brief(thread_context: dict | None) -> str:
+def _extract_turns(thread_context: dict | None, agent: str = "orchestrator") -> list[dict]:
+    if not thread_context:
+        return []
+    raw = thread_context.get("recent_turns")
+    if isinstance(raw, dict):
+        return list(raw.get(agent) or [])
+    if isinstance(raw, list):
+        return list(raw) if agent == "orchestrator" else [t for t in raw if t.get("agent") == agent]
+    return []
+
+
+def thread_context_brief(thread_context: dict | None, agent: str = "orchestrator") -> str:
     if not thread_context:
         return ""
 
     lines = []
 
     summary = thread_context.get("summary")
-    if summary:
+    if summary and agent == "orchestrator":
         lines.append(f"Earlier summary: {summary}")
 
-    recent_turns = thread_context.get("recent_turns") or []
+    recent_turns = _extract_turns(thread_context, agent=agent)
     has_per_turn_attribution = False
     if recent_turns:
-        lines.append("Prior queries in this chat:")
+        header = "Prior queries in this chat:" if agent == "orchestrator" else f"Prior {agent} queries in this chat:"
+        lines.append(header)
         for idx, turn in enumerate(recent_turns, start=1):
             turn_summary = (turn.get("summary") or "").strip()
             if not turn_summary:
@@ -50,7 +62,7 @@ def thread_context_brief(thread_context: dict | None) -> str:
                 entry += f" | artifacts: {'; '.join(_format_artifact(a) for a in artifacts_created)}"
             lines.append(entry)
 
-    if not has_per_turn_attribution:
+    if agent == "orchestrator" and not has_per_turn_attribution:
         files_used = thread_context.get("files_used") or []
         if files_used:
             lines.append(f"Queried file_ids: {files_used}")

@@ -187,6 +187,7 @@ class OrchestratorAgent:
         ask_user=None,
         database_connections: list = None,
         mentioned_file_ids: list = None,
+        on_agent_complete=None,
     ) -> OrchestratorResult:
         constraints = constraints or {}
         self.tools.workspace_id = workspace_id
@@ -199,6 +200,8 @@ class OrchestratorAgent:
         self.tools.cancel_check = cancel_check
         self.tools.ask_user_callback = ask_user
         self.tools.database_connections = database_connections or []
+        self.tools.thread_context = thread_context
+        self.tools.on_agent_complete = on_agent_complete
 
         tool_names = capabilities.select_orchestrator_tools(
             self.tools.catalog,

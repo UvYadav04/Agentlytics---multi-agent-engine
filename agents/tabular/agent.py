@@ -2,6 +2,7 @@ import json
 import os
 import re
 import time
+from datetime import datetime, timezone
 
 from autogen_agentchat.agents import AssistantAgent
 from autogen_core import CancellationToken
@@ -24,6 +25,13 @@ except Exception:
         return lambda fn: fn
 
 
+_VIZ_REQUEST_RE = re.compile(
+    r"\b(?:chart|plot|graph|visuali[sz]e|visuali[sz]ation|diagram|histogram|pie|heatmap|scatter|box\s*plot|timeline|distribution|bar|line|dashboard)\b",
+    re.IGNORECASE,
+)
+_DASHBOARD_REQUEST_RE = re.compile(r"\bdashboard\b", re.IGNORECASE)
+
+
 class TabularAgent:
     def __init__(
         self, assigned_files: list, storage=None, workspace_id: str = "default",
@@ -34,7 +42,8 @@ class TabularAgent:
         **kwargs,
     ):
         self.logger = get_agent_logger("tabular_agent")
-        
+        self.direct_route = direct_route
+
         self.tools = TabularTools(
             assigned_files, storage=storage, workspace_id=workspace_id,
             chat_id=chat_id, sandbox_manager=sandbox_manager,
@@ -45,32 +54,38 @@ class TabularAgent:
         )
         model_config = get_model_config()
         fallback_provider = get_settings().get("FALLBACK_LLM_PROVIDER", "groq")
-        client = LLMProvider(
+        self.model_client = LLMProvider(
             model_config["provider"], fallback_provider=fallback_provider,
         ).get_client(model_config["model"])
 
-        self.agent = AssistantAgent(
-            name="tabular_agent",
-            model_client=client,
-            tools=[
-                self.tools.run_python,
-                self.tools.create_visualizations,
-                self.tools.build_live_dashboard,
-                self.tools.ask_user,
-            ],
-            system_message=get_system_message(direct_route),
-            reflect_on_tool_use=False,
-            max_tool_iterations=5,
-        )
+        self.agent = self._build_agent()
         self.last_transform_script: str | None = None
         self.last_transform_file_ids: list = []
+
+    def _select_tools(self, objective: str = "") -> list:
+        selected = [self.tools.run_python]
+        if _VIZ_REQUEST_RE.search(objective or ""):
+            selected.append(self.tools.create_visualizations)
+        if _DASHBOARD_REQUEST_RE.search(objective or ""):
+            selected.append(self.tools.build_live_dashboard)
+        selected.append(self.tools.ask_user)
+        return selected
+
+    def _build_agent(self, objective: str = "") -> AssistantAgent:
+        return AssistantAgent(
+            name="tabular_agent",
+            model_client=self.model_client,
+            tools=self._select_tools(objective=objective),
+            system_message=get_system_message(self.direct_route),
+            reflect_on_tool_use=False,
+            max_tool_iterations=4,
+        )
 
     @trace_agent(name="tabular_agent_run", component="agent.tabular")
     async def run(
         self, objective: str, constraints: dict = None, on_event=None, thread_context: dict = None,
         cancel_check=None, ask_user=None,
     ) -> TabularFindings:
-        await self.agent.on_reset(CancellationToken())
         self.last_transform_script = None
         self.last_transform_file_ids = []
         self.tools.saved_artifacts = {}
@@ -80,15 +95,22 @@ class TabularAgent:
         self.tools.run_python_count = 0
         self.tools.last_run_python_error = None
 
+        self.agent = self._build_agent(objective=objective)
+
         constraints = constraints or {}
         allowed_files = self.tools.list_allowed_files()
-        task = (
-            f"Objective: {objective}\n"
-            f"Assigned files (exact file_id, table_name, columns, and sample rows - do not guess or "
-            f"invent others): {allowed_files}\n"
-            f"Constraints: {constraints}\n\n"
-            f"{thread_context_brief(thread_context)}"
-        )
+        today_utc = datetime.now(timezone.utc).date().isoformat()
+        task_parts = [
+            f"Today: {today_utc} (UTC)",
+            f"Objective: {objective}",
+            f"Assigned files: {json.dumps(allowed_files, separators=(',', ':'))}",
+        ]
+        if constraints:
+            task_parts.append(f"Constraints: {constraints}")
+        brief = thread_context_brief(thread_context, agent="tabular")
+        if brief:
+            task_parts.append(brief)
+        task = "\n".join(task_parts)
         self.logger.info("objective sent to agent: %s", task)
 
         run_start = time.perf_counter()
