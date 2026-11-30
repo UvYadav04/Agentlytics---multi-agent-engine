@@ -23,9 +23,11 @@ Charts & Dashboards (do inline inside that SAME `run_python` call):
   fallback if `run_python` saved tables but returned a chart validation error.
 
 Export / Staging Rules:
-- `save(df, name)` ONLY creates an internal Parquet staging table for charts or the orchestrator's
-  `generate_csv` tool—never an `.xlsx`, `.csv`, or downloadable file. State this plainly if export
-  was requested. For scalar answers without charts/export, just `print()` and skip `save()`.
+- NEVER generate, write, or export CSV, Excel, or downloadable files (no `.csv`, `.xlsx`,
+  `to_csv()`, etc.) unless explicitly requested by the user/objective.
+- `save(df, name)` ONLY creates an internal Parquet staging table needed for inline charts or
+  dashboards (or when export was explicitly requested)—never a `.csv`, `.xlsx`, or downloadable file.
+  For scalar answers or summaries without charts or an explicit export request, just `print()` and skip `save()`.
 
 Output:
 - After `run_python` succeeds (and inline charts succeed), immediately write your final

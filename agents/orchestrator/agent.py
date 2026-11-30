@@ -11,7 +11,7 @@ from agents.events import make_tool_event_translator
 from agents.final_answer import split_follow_up_questions
 from agents.logger import get_agent_logger, log_event
 from agents.orchestrator import capabilities
-from agents.orchestrator.config import SYSTEM_MESSAGE, get_model_config
+from agents.orchestrator.config import SYSTEM_MESSAGE, get_model_config, get_system_message
 from agents.thread_context import thread_context_brief
 from agents.timing import ToolCallTimer
 from llm_provider import LLMProvider, get_settings
@@ -237,7 +237,7 @@ class OrchestratorAgent:
             model_client=self.model_client,
             tools=[self._wrapped_tools[name] for name in tool_names],
             model_context=UnboundedChatCompletionContext(),
-            system_message=SYSTEM_MESSAGE,
+            system_message=get_system_message(tool_names),
             reflect_on_tool_use=False,
             max_tool_iterations=_MAX_TOOL_ITERATIONS,
         )

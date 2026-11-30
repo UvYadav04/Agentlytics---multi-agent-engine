@@ -260,13 +260,13 @@ class OrchestratorTools(AskUserMixin):
             only valid queryable file_ids (type csv, parquet, or table) in assigned_files.
             Returns compact findings, not raw data or code.
 
-            Set must_export=True when you will follow up with generate_csv/generate_dashboard.
+            Leave `must_export=False` for analysis, calculations, and chart requests—never export
+            or generate CSV files unless the user explicitly requested a CSV/file export.
+            Only set `must_export=True` when the user explicitly asked to download/export a CSV.
             Note: Tabular Agent's `save()` ONLY stages an internal Parquet table (`artifact_refs`),
-            NOT a user-downloadable file and NEVER an .xlsx workbook. To give the user a
-            downloadable CSV, you MUST call `generate_csv(file_id)` afterwards (.xlsx export is
-            not supported).
-            If the objective calls for a chart, Tabular Agent generates and saves it via
-            create_visualizations and lists it in the returned `charts` field."""
+            NOT a user-downloadable CSV or `.xlsx` file.
+            If the objective calls for a chart, Tabular Agent generates it directly via
+            `run_python(visualizations=...)` / `create_visualizations` and lists it in `charts`."""
         constraints = constraints or {}
         assigned_files = _normalize_assigned_files(assigned_files)
         self.state.selected_files.extend(f.file_id for f in assigned_files)
