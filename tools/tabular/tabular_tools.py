@@ -1,11 +1,13 @@
 import asyncio
 import json
 import logging
+import os
 import re
 import time
+from collections import OrderedDict
 from typing import Optional
 
-from sandbox.path_resolver import new_artifact_id
+from sandbox.path_resolver import get_parquet_path, new_artifact_id
 from shared.services import DashboardService, FileSystemService, TableArtifactService, VisualizationService
 from tools.ask_user import AskUserMixin
 from tools.reporting.models import ChartSpec
@@ -29,6 +31,10 @@ except Exception:
         return lambda fn: fn
 
 logger = logging.getLogger("tools.tabular")
+
+# Bounded mtime-keyed cache for file metadata (row_count, columns, sample_rows)
+_FILE_META_CACHE: OrderedDict[tuple, tuple[int, list, list]] = OrderedDict()
+_FILE_META_CACHE_MAX = 256
 
 
 class TabularTools(AskUserMixin):
@@ -84,21 +90,37 @@ class TabularTools(AskUserMixin):
         return '"' + str(name).replace('"', '""') + '"'
 
     def list_allowed_files(self) -> list:
-        """Return metadata (row count, columns, sample rows, queryable table_name) for every file assigned to
-        this agent. Use table_name (not file_id) to refer to a file inside run_python's dfs
-        dict and sql() calls - file_id may contain characters (dots, hyphens) that aren't valid
-        identifiers."""
+        """Return metadata (row count, columns, sample rows, queryable table_name) for assigned files."""
         files = []
         for file_id, file_ref in self.assigned_files.items():
             table = self._table(file_id)
-            row_count = self.con.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
-            columns = [d[0] for d in self.con.execute(f"SELECT * FROM {table} LIMIT 0").description]
-            sample_rows = []
-            try:
-                sample_df = self.con.execute(f"SELECT * FROM {table} LIMIT 3").df()
-                sample_rows = json.loads(sample_df.to_json(orient="records", date_format="iso"))
-            except Exception:
-                pass
+            cache_key = None
+            if self.root_dir:
+                try:
+                    pq_path = get_parquet_path(self.root_dir, self.workspace_id, file_id)
+                    if os.path.isfile(pq_path):
+                        cache_key = (str(self.root_dir), self.workspace_id, file_id, table, os.path.getmtime(pq_path))
+                except Exception:
+                    cache_key = None
+
+            cached = _FILE_META_CACHE.get(cache_key) if cache_key is not None else None
+            if cached is not None:
+                _FILE_META_CACHE.move_to_end(cache_key)
+                row_count, columns, sample_rows = cached
+            else:
+                row_count = self.con.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
+                columns = [d[0] for d in self.con.execute(f"SELECT * FROM {table} LIMIT 0").description]
+                sample_rows = []
+                try:
+                    sample_df = self.con.execute(f"SELECT * FROM {table} LIMIT 3").df()
+                    sample_rows = json.loads(sample_df.to_json(orient="records", date_format="iso"))
+                except Exception:
+                    pass
+                if cache_key is not None:
+                    _FILE_META_CACHE[cache_key] = (row_count, columns, sample_rows)
+                    if len(_FILE_META_CACHE) > _FILE_META_CACHE_MAX:
+                        _FILE_META_CACHE.popitem(last=False)
+
             files.append({
                 "file_id": file_id,
                 "table_name": table,
@@ -162,38 +184,15 @@ class TabularTools(AskUserMixin):
         visualizations: Optional[list[dict]] = None,
         dashboard_title: Optional[str] = None,
     ) -> dict:
-        """Execute Python code in an isolated sandbox, and optionally render charts in the SAME step.
+        """Execute a complete Python script in the sandbox, and optionally render charts/dashboards inline.
 
-        Write ONE complete script that does the whole task (query, transform, compute, and save) - do not
-        split the task across multiple run_python calls to explore step by step. You are allowed at most 3
-        run_python calls per task. Only call this again if a runtime exception forces a bug fix.
-
-        If charts or a dashboard are requested, pass `visualizations` (and optional `dashboard_title`)
-        right here in this same call using `artifact_name` matching the `name` passed to `save(df, name)`
-        in your script. Charts will be validated and generated automatically as soon as the script succeeds,
-        without needing a separate `create_visualizations` turn.
-
-        Each item in `visualizations` supports:
-        - artifact_name: the `name` string you passed to `save(df, name)` inside `code`
-        - chart_type: "bar", "line", "timeline", "scatter3d", "surface", "pie", "histogram", "box", or "heatmap"
-        - title: Chart title
-        - Required column mappings based on chart_type (matching columns of the saved DataFrame):
-            * bar/line: label_column + value_columns (wide), OR label_column + series_column + value_column (long)
-            * timeline: time_column + value_columns, OR time_column + series_column + value_column
-            * scatter3d/surface/heatmap: x_column, y_column, z_column
-            * pie: label_column + value_column
-            * histogram: value_column (optional series_column, bins)
-            * box: value_column (optional label_column)
-
-        Already defined in the global namespace - never import or redefine them:
-        - dfs: {table_name: DataFrame} for every assigned file
-        - describe(df): summary of a DataFrame
-        - preview(df): small preview of a DataFrame
-        - sql(query): runs SQL, returns a DataFrame
-        - save(df, name): saves an internal Parquet staging table ONLY (NOT .xlsx, NOT .csv, NOT user-downloadable); returns its file_id for visualizations or orchestrator generate_csv
-
-        Only pandas (`pd`), numpy (`np`), and duckdb are installed - no matplotlib, sklearn, or other
-        third-party packages. Do not import anything; use the given functions directly."""
+        Parameters:
+        - code: Self-contained script using preloaded globals (`dfs[table_name]`, `sql(query)`,
+          `describe(df)`, `preview(df)`, `save(df, name)`). Only `pd`, `np`, and `duckdb` are available.
+        - file_ids: Exact `file_id`s to mount in `dfs`.
+        - visualizations (optional): List of chart specs (`artifact_name` matching `save(df, name)`,
+          `chart_type`, `title`, and column fields per system prompt) generated automatically after `code`.
+        - dashboard_title (optional): Bundles all valid `visualizations` into a live dashboard."""
         if self._sandbox is None:
             raise RuntimeError("no storage configured for this agent, cannot run the sandbox")
 
@@ -338,59 +337,11 @@ class TabularTools(AskUserMixin):
         visualizations: list[dict],
         dashboard_title: Optional[str] = None,
     ) -> dict:
-        """Generate charts for one or more previously saved artifacts.
+        """Fallback tool to generate charts from already-saved `file_id`s when inline `run_python`
+        visualization specs failed validation (prefer passing `visualizations` inside `run_python`).
 
-        Call this ONCE per run after all required save() calls. Pass every desired chart
-        in a single `visualizations` list.
-
-        Parameters:
-        - visualizations: list of chart specifications.
-        - dashboard_title (optional): If the user asked to build or create a dashboard (not
-          just a single chart), provide the dashboard title here (e.g. "Sales Overview").
-          All valid charts in this call will automatically be bundled into a persistent,
-          auto-refreshing dashboard that stays live over time.
-
-        Each visualization must include:
-        - file_id: file_id returned by save() in this session.
-        - chart_type: "bar", "line", "timeline", "scatter3d", "surface", "pie", "histogram",
-          "box", or "heatmap".
-        - title: Chart title.
-        - Required column mappings based on chart_type:
-            * bar/line:
-                - label_column + value_columns (wide format), OR
-                - label_column + series_column + value_column (long format)
-            * timeline:
-                - time_column + value_columns, OR
-                - time_column + series_column + value_column
-            * scatter3d/surface:
-                - x_column, y_column, z_column
-            * pie:
-                - label_column (category/slice) + value_column (single numeric)
-            * histogram:
-                - value_column (single numeric column to bin/count)
-                - optional series_column to overlay one histogram per group
-                - optional bins (int) to control bucket count - auto if omitted
-            * box:
-                - value_column (single numeric column)
-                - optional label_column to draw one box per category instead of a single box
-            * heatmap:
-                - x_column, y_column, z_column (z is averaged per x/y cell)
-
-        Column names must exactly match those in the saved artifact.
-
-        Each chart is validated independently. Invalid requests fail individually without
-        affecting the others.
-
-        Returns:
-        {
-            "status": "success" | "partial_error" | "error",
-            "charts": [...],   # Successfully generated charts
-            "dashboard": {...}, # Present if dashboard_title was provided
-            "errors": [...]    # Validation/generation failures
-        }
-
-        If the account's chart limit has been reached, no charts are generated. Do not
-        retry; inform the user that the chart limit has been reached.
+        Each spec in `visualizations` uses `file_id`, `chart_type`, `title`, and exact saved columns.
+        Pass `dashboard_title` only if the user explicitly asked to build a live dashboard.
         """
         if self.reporting is None:
             return {

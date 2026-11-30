@@ -1,8 +1,8 @@
+import functools
 import inspect
 import time
 import uuid
 from datetime import datetime, timezone
-from typing import List
 
 from autogen_agentchat.agents import AssistantAgent
 from autogen_core.model_context import UnboundedChatCompletionContext
@@ -36,7 +36,7 @@ except Exception:
 
 _AGENT_NAME = "orchestrator_agent"
 
-_MAX_OUTER_ITERATIONS = 25
+_MAX_TOOL_ITERATIONS = 8
 
 _tracer = get_tracer("analyzerEngine.orchestrator")
 _meter = get_meter("analyzerEngine.orchestrator")
@@ -47,142 +47,91 @@ _tool_duration = _meter.create_histogram(
 _ERROR_STATUS = None
 
 
-class _CapabilityHolder:
-    __slots__ = ("value",)
+def _record_tool_result(m_span, result) -> str:
+    if isinstance(result, dict) and (result.get("success") is False or result.get("error")):
+        if m_span and hasattr(m_span, "set_output"):
+            m_span.status = "error"
+            m_span.error = {
+                "type": "ToolExecutionError",
+                "message": str(result.get("error") or "Tool execution failed"),
+            }
+        return "error"
+    if hasattr(result, "error") and getattr(result, "error", None):
+        if m_span and hasattr(m_span, "set_output"):
+            m_span.status = "error"
+            m_span.error = {
+                "type": "AgentExecutionError",
+                "message": str(getattr(result, "error")),
+            }
+        return "error"
+    if m_span and hasattr(m_span, "set_output"):
+        m_span.set_output("result", safe_serialize(result))
+    return "ok"
 
-    def __init__(self):
-        self.value: list[str] = []
+
+def _record_tool_exception(m_span, span, exc: Exception) -> None:
+    span.record_exception(exc)
+    if _ERROR_STATUS is not None:
+        span.set_status(_ERROR_STATUS)
+    if m_span and hasattr(m_span, "set_output"):
+        import traceback
+        m_span.set_output("error", str(exc))
+        m_span.status = "error"
+        m_span.error = {
+            "type": type(exc).__name__,
+            "message": str(exc),
+            "traceback": traceback.format_exc(),
+        }
 
 
-def _wrap_with_next_capabilities(func, holder: "_CapabilityHolder"):
-    orig_sig = inspect.signature(func)
-    next_capabilities_param = inspect.Parameter(
-        "next_capabilities",
-        kind=inspect.Parameter.KEYWORD_ONLY,
-        default=[],
-        annotation=List[str],
-    )
-    new_sig = orig_sig.replace(parameters=[*orig_sig.parameters.values(), next_capabilities_param])
-
+def _wrap_traced_tool(func):
     tool_name = getattr(func, "__name__", "tool")
 
     if inspect.iscoroutinefunction(func):
+        @functools.wraps(func)
         async def wrapper(**kwargs):
-            holder.value = list(kwargs.pop("next_capabilities", None) or [])
             t0 = time.monotonic()
             outcome = "ok"
-            step_type = "tool"
             with trace_span(
                 name=tool_name,
                 component=f"orchestrator.tool.{tool_name}",
-                step_type=step_type,
+                step_type="tool",
                 inputs=safe_serialize(kwargs),
             ) as m_span:
                 with _tracer.start_as_current_span(f"tool.{tool_name}") as span:
                     try:
                         result = await func(**kwargs)
-                        if isinstance(result, dict) and (result.get("success") is False or result.get("error")):
-                            outcome = "error"
-                            if m_span and hasattr(m_span, "set_output"):
-                                m_span.status = "error"
-                                m_span.error = {
-                                    "type": "ToolExecutionError",
-                                    "message": str(result.get("error") or "Tool execution failed"),
-                                }
-                        elif hasattr(result, "error") and getattr(result, "error", None):
-                            outcome = "error"
-                            if m_span and hasattr(m_span, "set_output"):
-                                m_span.status = "error"
-                                m_span.error = {
-                                    "type": "AgentExecutionError",
-                                    "message": str(getattr(result, "error")),
-                                }
-                        if m_span and hasattr(m_span, "set_output"):
-                            m_span.set_output("result", safe_serialize(result))
+                        outcome = _record_tool_result(m_span, result)
                         return result
                     except Exception as exc:
                         outcome = "error"
-                        span.record_exception(exc)
-                        if _ERROR_STATUS is not None:
-                            span.set_status(_ERROR_STATUS)
-                        if m_span and hasattr(m_span, "set_output"):
-                            import traceback
-                            m_span.set_output("error", str(exc))
-                            m_span.status = "error"
-                            m_span.error = {
-                                "type": type(exc).__name__,
-                                "message": str(exc),
-                                "traceback": traceback.format_exc(),
-                            }
+                        _record_tool_exception(m_span, span, exc)
                         raise
                     finally:
                         _tool_duration.record((time.monotonic() - t0) * 1000, {"tool": tool_name, "outcome": outcome})
     else:
+        @functools.wraps(func)
         def wrapper(**kwargs):
-            holder.value = list(kwargs.pop("next_capabilities", None) or [])
             t0 = time.monotonic()
             outcome = "ok"
-            step_type = "tool"
             with trace_span(
                 name=tool_name,
                 component=f"orchestrator.tool.{tool_name}",
-                step_type=step_type,
+                step_type="tool",
                 inputs=safe_serialize(kwargs),
             ) as m_span:
                 with _tracer.start_as_current_span(f"tool.{tool_name}") as span:
                     try:
                         result = func(**kwargs)
-                        if isinstance(result, dict) and (result.get("success") is False or result.get("error")):
-                            outcome = "error"
-                            if m_span and hasattr(m_span, "set_output"):
-                                m_span.status = "error"
-                                m_span.error = {
-                                    "type": "ToolExecutionError",
-                                    "message": str(result.get("error") or "Tool execution failed"),
-                                }
-                        elif hasattr(result, "error") and getattr(result, "error", None):
-                            outcome = "error"
-                            if m_span and hasattr(m_span, "set_output"):
-                                m_span.status = "error"
-                                m_span.error = {
-                                    "type": "AgentExecutionError",
-                                    "message": str(getattr(result, "error")),
-                                }
-                        if m_span and hasattr(m_span, "set_output"):
-                            m_span.set_output("result", safe_serialize(result))
+                        outcome = _record_tool_result(m_span, result)
                         return result
                     except Exception as exc:
                         outcome = "error"
-                        span.record_exception(exc)
-                        if _ERROR_STATUS is not None:
-                            span.set_status(_ERROR_STATUS)
-                        if m_span and hasattr(m_span, "set_output"):
-                            import traceback
-                            m_span.set_output("error", str(exc))
-                            m_span.status = "error"
-                            m_span.error = {
-                                "type": type(exc).__name__,
-                                "message": str(exc),
-                                "traceback": traceback.format_exc(),
-                            }
+                        _record_tool_exception(m_span, span, exc)
                         raise
                     finally:
                         _tool_duration.record((time.monotonic() - t0) * 1000, {"tool": tool_name, "outcome": outcome})
 
-    wrapper.__name__ = func.__name__
-    wrapper.__signature__ = new_sig
-    wrapper.__annotations__ = {**getattr(func, "__annotations__", {}), "next_capabilities": List[str]}
-    base_doc = (func.__doc__ or "").rstrip()
-    wrapper.__doc__ = (
-        f"{base_doc}\n\n"
-        "next_capabilities (optional): declare which additional capability-gated tools you'll "
-        "need for your VERY NEXT call, so they're added to your toolset without bloating every "
-        "turn's prompt - pass their names as a list, e.g. [\"dashboard\"]. Registered "
-        f"capabilities:\n{capabilities.capability_catalog_text()}\n"
-        "Leave this empty (or omit it) if your next step doesn't need anything beyond your "
-        "current tools - capabilities requested here stay available for one step only, ask "
-        "again if you still need them after that."
-    )
     return wrapper
 
 
@@ -212,9 +161,8 @@ class OrchestratorAgent:
         self.tools.database_access = database_access
         self.model_client = client
 
-        self._capability_holder = _CapabilityHolder()
         self._wrapped_tools = {
-            name: _wrap_with_next_capabilities(getattr(self.tools, name), self._capability_holder)
+            name: _wrap_traced_tool(getattr(self.tools, name))
             for name in capabilities.all_tool_names()
         }
 
@@ -255,69 +203,54 @@ class OrchestratorAgent:
         tool_timer = ToolCallTimer(self.logger)
         final_text = ""
 
-        model_context = UnboundedChatCompletionContext()
-        active_capabilities: list[str] = []
-        next_task = task
+        tool_names = capabilities.select_orchestrator_tools(
+            self.tools.catalog,
+            database_connections=database_connections,
+            objective=objective,
+        )
+        self.logger.info(
+            "orchestrator run: exposing %d tools (%s)",
+            len(tool_names), ", ".join(tool_names),
+        )
+
+        agent = AssistantAgent(
+            name=_AGENT_NAME,
+            model_client=self.model_client,
+            tools=[self._wrapped_tools[name] for name in tool_names],
+            model_context=UnboundedChatCompletionContext(),
+            system_message=SYSTEM_MESSAGE,
+            reflect_on_tool_use=False,
+            max_tool_iterations=_MAX_TOOL_ITERATIONS,
+        )
 
         with _tracer.start_as_current_span(
             "orchestrator.planner_loop", attributes={"objective.chars": len(objective)},
         ) as planner_span:
             try:
-                for outer_iteration in range(_MAX_OUTER_ITERATIONS):
-                    tool_names = capabilities.CORE_TOOLS + capabilities.tools_for_capabilities(active_capabilities)
-                    iteration_agent = AssistantAgent(
-                        name=_AGENT_NAME,
-                        model_client=self.model_client,
-                        tools=[self._wrapped_tools[name] for name in tool_names],
-                        model_context=model_context,
-                        system_message=SYSTEM_MESSAGE,
-                        reflect_on_tool_use=False,
-                        max_tool_iterations=1,
-                    )
-                    self._capability_holder.value = []
-                    ended_in_final_answer = False
+                stream = agent.run_stream(task=task)
+                try:
+                    async for event in stream:
+                        if not hasattr(event, "messages"):
+                            log_event(self.logger, event)
+                            tool_timer.record(event)
+                            if type(event).__name__ == "TextMessage" and getattr(event, "source", None) == _AGENT_NAME:
+                                final_text = event.content
+                            if on_event is not None:
+                                for translated in self._translate_event(event):
+                                    await on_event(translated)
 
-                    self.logger.info(
-                        "orchestrator outer iteration %d: exposing %d tools (%s)",
-                        outer_iteration, len(tool_names), ", ".join(tool_names),
-                    )
-                    stream = iteration_agent.run_stream(task=next_task)
-                    next_task = None
-                    try:
-                        async for event in stream:
-                            if not hasattr(event, "messages"):
-                                log_event(self.logger, event)
-                                tool_timer.record(event)
-                                if type(event).__name__ == "TextMessage" and getattr(event, "source", None) == _AGENT_NAME:
-                                    final_text = event.content
-                                    ended_in_final_answer = True
-                                if on_event is not None:
-                                    for translated in self._translate_event(event):
-                                        await on_event(translated)
-
-                            if cancel_check is not None and await cancel_check():
-                                await stream.aclose()
-                                if on_event is not None:
-                                    await on_event({"type": "cancelled", "message": "Investigation cancelled."})
-                                raise InvestigationCancelled(self.tools.state)
-                    finally:
-                        aclose = getattr(stream, "aclose", None)
-                        if aclose is not None:
-                            try:
-                                await aclose()
-                            except Exception:
-                                pass
-
-                    if ended_in_final_answer:
-                        break
-
-                    active_capabilities = list(self._capability_holder.value)
-                else:
-                    self.logger.warning(
-                        "orchestrator hit _MAX_OUTER_ITERATIONS (%d) without a final text answer",
-                        _MAX_OUTER_ITERATIONS,
-                    )
-                planner_span.set_attribute("orchestrator.outer_iterations", outer_iteration + 1)
+                        if cancel_check is not None and await cancel_check():
+                            await stream.aclose()
+                            if on_event is not None:
+                                await on_event({"type": "cancelled", "message": "Investigation cancelled."})
+                            raise InvestigationCancelled(self.tools.state)
+                finally:
+                    aclose = getattr(stream, "aclose", None)
+                    if aclose is not None:
+                        try:
+                            await aclose()
+                        except Exception:
+                            pass
             except Exception as exc:
                 if not isinstance(exc, InvestigationCancelled):
                     planner_span.record_exception(exc)
@@ -395,7 +328,7 @@ class OrchestratorAgent:
         "get_file_details": "Getting file metadata",
         "list_tables": "Listing tables",
         "list_file_formats": "Checking file types",
-        "generate_hypotheses": "Generating hypotheses",
+        # "generate_hypotheses": "Generating hypotheses",
         "invoke_tabular_agent": "Assigning an agent",
         "invoke_database_agent": "Querying database",
         "invoke_document_agent": "Assigning an agent",
@@ -403,9 +336,6 @@ class OrchestratorAgent:
         "generate_csv": "Exporting a CSV",
         "generate_report": "Writing a report",
         "generate_dashboard": "Building a real-time dashboard",
-        "get_current_date": "Checking today's date",
-        "recall_user_info": "Recalling saved preferences",
-        "request_capabilities": "Preparing to generate a file",
         "ask_user": "Asking you a question",
     }
 

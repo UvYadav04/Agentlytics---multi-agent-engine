@@ -17,14 +17,21 @@ from llm_provider.errors import classify_llm_error
 
 logger = logging.getLogger("llm_provider.retry")
 
-MAX_RETRY_DELAY_S = 8.0
+MAX_RETRY_DELAY_S = 2.0
 
 
 class RetryingChatCompletionClient(ChatCompletionClient):
-    def __init__(self, inner: ChatCompletionClient, max_attempts: int = 5, base_delay_s: float = 1.0):
+    def __init__(
+        self,
+        inner: ChatCompletionClient,
+        max_attempts: int = 2,
+        base_delay_s: float = 0.5,
+        max_retry_delay_s: float = MAX_RETRY_DELAY_S,
+    ):
         self._inner = inner
         self._max_attempts = max_attempts
         self._base_delay_s = base_delay_s
+        self._max_retry_delay_s = max_retry_delay_s
 
     async def create(self, messages, *, tools=[], tool_choice="auto", json_output=None,
                       extra_create_args={}, cancellation_token=None) -> CreateResult:
@@ -46,15 +53,15 @@ class RetryingChatCompletionClient(ChatCompletionClient):
                         )
                     raise
                 if info.retry_after_s and info.retry_after_s > 0:
-                    if info.retry_after_s > MAX_RETRY_DELAY_S:
+                    if info.retry_after_s > self._max_retry_delay_s:
                         logger.warning(
                             "llm call rate-limited with long retry-after (%.1fs > %.1fs max), skipping sleep to trigger fallback: %s",
-                            info.retry_after_s, MAX_RETRY_DELAY_S, exc,
+                            info.retry_after_s, self._max_retry_delay_s, exc,
                         )
                         raise
-                    delay = info.retry_after_s + random.uniform(0.1, 0.5)
+                    delay = min(info.retry_after_s + random.uniform(0.05, 0.25), self._max_retry_delay_s)
                 else:
-                    delay = self._base_delay_s * (2 ** (attempt - 1)) + random.uniform(0, 0.5)
+                    delay = min(self._base_delay_s * (2 ** (attempt - 1)) + random.uniform(0, 0.25), self._max_retry_delay_s)
                 logger.warning(
                     "llm call failed (%s) on attempt %d/%d, retrying in %.2fs: %s",
                     info.kind, attempt, self._max_attempts, delay, exc,

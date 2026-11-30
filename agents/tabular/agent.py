@@ -53,7 +53,6 @@ class TabularAgent:
             name="tabular_agent",
             model_client=client,
             tools=[
-                self.tools.list_allowed_files,
                 self.tools.run_python,
                 self.tools.create_visualizations,
                 self.tools.build_live_dashboard,
@@ -85,9 +84,8 @@ class TabularAgent:
         allowed_files = self.tools.list_allowed_files()
         task = (
             f"Objective: {objective}\n"
-            f"Assigned files - use these exact file_id/table_name values, do not guess or "
-            f"invent others, and you do not need to call list_allowed_files again unless you "
-            f"want to re-check them: {allowed_files}\n"
+            f"Assigned files (exact file_id, table_name, columns, and sample rows - do not guess or "
+            f"invent others): {allowed_files}\n"
             f"Constraints: {constraints}\n\n"
             f"{thread_context_brief(thread_context)}"
         )

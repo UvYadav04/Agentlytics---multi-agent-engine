@@ -21,10 +21,14 @@ def build_client(model: str = None):
     elif target_model == "gpt-oss-120b":
         target_model = "openai/gpt-oss-120b"
 
+    timeout_s = float(settings.get("LLM_TIMEOUT_SECONDS", 20.0) or 20.0)
+
     return OpenAIChatCompletionClient(
         model=target_model,
         api_key=settings.GROQ_API_KEY,
         base_url="https://api.groq.com/openai/v1",
         model_info=MODEL_INFO,
         parallel_tool_calls=False,
+        timeout=timeout_s,
+        max_retries=0,
     )

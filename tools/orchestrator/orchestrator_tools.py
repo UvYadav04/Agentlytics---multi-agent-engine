@@ -10,8 +10,8 @@ from shared.services import DashboardService, FileSystemService, TableArtifactSe
 from tools.ask_user import AskUserMixin
 from tools.database.connection_manager import ConnectionManager
 from sandbox.path_resolver import InvalidArtifactIdError, get_parquet_path, validate_segment
-from tools.hypothesis.hypothesis_tools import HypothesisTools
-from tools.hypothesis.models import HypothesisResult
+# from tools.hypothesis.hypothesis_tools import HypothesisTools
+# from tools.hypothesis.models import HypothesisResult
 from tools.document.document_processor import DocumentProcessor
 from tools.document.metadata import build_document_metadata_brief
 from tools.orchestrator.file_catalog import is_tabular_output_ref
@@ -65,7 +65,7 @@ class OrchestratorTools(AskUserMixin):
         self._vector_store = vector_store
         self._reranker = reranker
         self.memory = memory or LongTermMemory()
-        self.hypothesis_tools = HypothesisTools()
+        # self.hypothesis_tools = HypothesisTools()
         self.reporting = ReportingTools(storage, output_dir=reports_dir) if storage else None
         self.reports_dir = reports_dir
         self.on_event = None
@@ -336,17 +336,17 @@ class OrchestratorTools(AskUserMixin):
         self._record_event("document_processor", objective, result)
         return result
 
-    def generate_hypotheses(self, objective: str, context: dict, max_hypotheses: int = 5) -> HypothesisResult:
-        """Generate and prioritize hypotheses for complex investigations.
-
-            Use for open-ended or "why" questions before delegating to other agents.
-            Provide available_files (file_id, filename, file_type) and optional
-            known_findings for follow-up investigations. Skip this for direct
-            questions; delegate straight to the appropriate agent."""
-        result = self.hypothesis_tools.generate_hypotheses(objective, context, max_hypotheses)
-        self._record_event("hypothesis", objective, result)
-        self.state.open_questions = [h.statement for h in result.hypotheses]
-        return result
+    # def generate_hypotheses(self, objective: str, context: dict, max_hypotheses: int = 5) -> HypothesisResult:
+    #     """Generate and prioritize hypotheses for complex investigations.
+    #
+    #         Use for open-ended or "why" questions before delegating to other agents.
+    #         Provide available_files (file_id, filename, file_type) and optional
+    #         known_findings for follow-up investigations. Skip this for direct
+    #         questions; delegate straight to the appropriate agent."""
+    #     result = self.hypothesis_tools.generate_hypotheses(objective, context, max_hypotheses)
+    #     self._record_event("hypothesis", objective, result)
+    #     self.state.open_questions = [h.statement for h in result.hypotheses]
+    #     return result
 
     def request_capabilities(self) -> str:
         """Unlock capability-gated tools (e.g. generate_csv, generate_report) for your VERY NEXT

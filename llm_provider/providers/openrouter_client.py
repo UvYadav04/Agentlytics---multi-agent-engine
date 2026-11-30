@@ -22,6 +22,8 @@ def build_client(model: str = None):
         "X-Title": "DataAnalyzer",
     }
 
+    timeout_s = float(settings.get("LLM_TIMEOUT_SECONDS", 20.0) or 20.0)
+
     return OpenAIChatCompletionClient(
         model=target_model,
         api_key=settings.get("OPENROUTER_API_KEY"),
@@ -29,4 +31,6 @@ def build_client(model: str = None):
         model_info=MODEL_INFO,
         parallel_tool_calls=False,
         default_headers=headers,
+        timeout=timeout_s,
+        max_retries=0,
     )

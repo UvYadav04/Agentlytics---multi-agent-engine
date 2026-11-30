@@ -23,10 +23,14 @@ def build_client(model: str = None):
     if target_model.startswith("openai/"):
         target_model = target_model[len("openai/"):]
 
+    timeout_s = float(settings.get("LLM_TIMEOUT_SECONDS", 20.0) or 20.0)
+
     return OpenAIChatCompletionClient(
         model=target_model,
         api_key=settings.get("CEREBRAS_API_KEY"),
         base_url="https://api.cerebras.ai/v1",
         model_info=MODEL_INFO,
         parallel_tool_calls=False,
+        timeout=timeout_s,
+        max_retries=0,
     )

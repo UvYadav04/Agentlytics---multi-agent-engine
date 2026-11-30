@@ -65,7 +65,7 @@ class DocumentAgent:
             ],
             system_message=get_system_message(direct_route),
             reflect_on_tool_use=False,
-            max_tool_iterations=10,
+            max_tool_iterations=6,
         )
 
     @trace_agent(name="document_agent_run", component="agent.document")
