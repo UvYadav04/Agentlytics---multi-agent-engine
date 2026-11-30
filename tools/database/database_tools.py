@@ -1,8 +1,12 @@
+import asyncio
+import json
 import logging
 import os
 import re
 import uuid
 from typing import Any, Optional
+
+from rapidfuzz import fuzz
 
 
 
@@ -17,6 +21,83 @@ except Exception:
         return lambda fn: fn
 
 logger = logging.getLogger("tools.database.database_tools")
+
+_MAX_BATCH_QUERIES = 10
+_CONN_ID_TAG_RE = re.compile(r"connection_id\s*=\s*([^\s,\]]+)", re.IGNORECASE)
+
+
+def _norm_label(value: Any) -> str:
+    return re.sub(r"[^a-z0-9]+", "", str(value or "").lower())
+
+
+def match_connection_entry(available_connections: list[dict], raw_ref: Optional[str]) -> Optional[dict]:
+    """Resolve a user/LLM-supplied connection_id, name, or database label to an authorized connection."""
+    conns = available_connections or []
+    if not conns:
+        return None
+    clean_id = str(raw_ref or "").strip().strip("'\"")
+    if not clean_id:
+        return conns[0] if len(conns) == 1 else None
+
+    tag_match = _CONN_ID_TAG_RE.search(clean_id)
+    if tag_match:
+        clean_id = tag_match.group(1).strip().strip("'\"")
+
+    # 1. Exact connection_id match
+    for c in conns:
+        if c.get("connection_id") == clean_id:
+            return c
+
+    # 2. Embedded full connection_id (>= 6 chars) inside a descriptive string
+    for c in conns:
+        cid = str(c.get("connection_id") or "")
+        if len(cid) >= 6 and cid in clean_id:
+            return c
+
+    # 3. Exact case-insensitive match on connection name or database name
+    lowered = clean_id.lower()
+    for field in ("name", "database"):
+        exact = [c for c in conns if c.get(field) and str(c[field]).strip().lower() == lowered]
+        if len(exact) == 1:
+            return exact[0]
+        if exact:
+            return exact[0]
+
+    # 4. Normalized alphanumeric match on name or database (e.g. "agentlytics_db" vs "agentlytics")
+    normed = _norm_label(clean_id)
+    if normed:
+        for field in ("name", "database"):
+            norm_matches = [c for c in conns if c.get(field) and _norm_label(c[field]) == normed]
+            if norm_matches:
+                return norm_matches[0]
+
+    # 5. Unambiguous prefix / substring match on connection_id
+    if len(clean_id) >= 4:
+        id_matches = [
+            c for c in conns
+            if (c.get("connection_id") or "").startswith(clean_id) or clean_id in (c.get("connection_id") or "")
+        ]
+        if len(id_matches) == 1:
+            return id_matches[0]
+
+    # 6. High-confidence fuzzy match against connection name / database
+    best_conn, best_score = None, 0.0
+    for c in conns:
+        for field in ("name", "database"):
+            val = str(c.get(field) or "")
+            if not val:
+                continue
+            score = fuzz.ratio(lowered, val.lower())
+            if score > best_score:
+                best_conn, best_score = c, score
+    if best_conn is not None and best_score >= 82:
+        return best_conn
+
+    # 7. Sole available connection fallback
+    if len(conns) == 1:
+        return conns[0]
+
+    return None
 
 
 class DatabaseTools(AskUserMixin):
@@ -44,7 +125,7 @@ class DatabaseTools(AskUserMixin):
         self.last_query_rows: list[dict] = []
         self.last_query_columns: list[Any] = []
         self.execute_query_count: int = 0
-        self.max_execute_query_calls: int = 5
+        self.max_execute_query_calls: int = 4
         self.consecutive_connection_errors: int = 0
 
     def list_available_connections(self) -> list[dict]:
@@ -61,40 +142,31 @@ class DatabaseTools(AskUserMixin):
                 "database": c.get("database"),
                 "objects": c.get("objects", [])[:40],
                 "schema": c.get("schema", {}),
+                "row_counts": c.get("row_counts", {}),
             }
             for c in self.available_connections
         ]
 
     async def _resolve_adapter(self, connection_id: str):
         clean_id = (connection_id or "").strip().strip("'\"")
+        matched = match_connection_entry(self.available_connections, clean_id)
+        target_id = matched.get("connection_id") if matched and matched.get("connection_id") else clean_id
+        if target_id != clean_id:
+            logger.info("Resolved connection reference '%s' -> '%s'", clean_id, target_id)
         try:
-            return await self.connection_manager.get_adapter(clean_id)
-        except LookupError:
-            # 1. Check if clean_id matches connection name (case-insensitive)
-            for c in self.available_connections:
-                if c.get("name") and str(c.get("name")).lower() == clean_id.lower():
-                    matched_id = c.get("connection_id")
-                    if matched_id:
-                        logger.info("Resolved connection_id '%s' by name -> '%s'", clean_id, matched_id)
-                        return await self.connection_manager.get_adapter(matched_id)
-
-            # 2. Check if clean_id is a prefix or substring of an available connection ID
-            if len(clean_id) >= 6:
-                for c in self.available_connections:
-                    cid = c.get("connection_id") or ""
-                    if cid.startswith(clean_id) or clean_id in cid:
-                        logger.info("Resolved partial connection_id '%s' -> '%s'", clean_id, cid)
-                        return await self.connection_manager.get_adapter(cid)
-
-            # 3. Fallback if exactly 1 connection is available in the workspace
-            if len(self.available_connections) == 1:
-                fallback_id = self.available_connections[0].get("connection_id")
-                if fallback_id and fallback_id != clean_id:
-                    logger.warning(
-                        "connection_id '%s' not found, falling back to sole available connection '%s'",
-                        clean_id, fallback_id,
-                    )
-                    return await self.connection_manager.get_adapter(fallback_id)
+            return await self.connection_manager.get_adapter(target_id)
+        except LookupError as exc:
+            if target_id != clean_id and clean_id:
+                try:
+                    return await self.connection_manager.get_adapter(clean_id)
+                except LookupError:
+                    pass
+            if self.available_connections:
+                choices = ", ".join(
+                    f"{c.get('name')} (database={c.get('database')}, db_type={c.get('db_type')}, connection_id={c.get('connection_id')})"
+                    for c in self.available_connections[:10]
+                )
+                raise LookupError(f"{exc} Available connections: {choices}") from exc
             raise
 
     @trace_tool(name="inspect_database_schema", component="tool.database.inspect_schema", step_type="database")
@@ -124,37 +196,71 @@ class DatabaseTools(AskUserMixin):
             logger.exception("Failed to inspect schema for connection %s", connection_id)
             return {"success": False, "error": f"Failed to inspect schema: {exc}"}
 
+    def _validate_dialect(self, db_type: Optional[str], query_obj: dict) -> Optional[dict]:
+        if db_type == "postgresql":
+            if "pipeline" in query_obj and "statement" not in query_obj and "sql" not in query_obj:
+                return {
+                    "success": False,
+                    "database_type": "postgresql",
+                    "error": "This is a PostgreSQL database. Please provide a SQL statement, not a MongoDB pipeline.",
+                }
+        elif db_type == "mongodb":
+            if ("statement" in query_obj or "sql" in query_obj) and "pipeline" not in query_obj:
+                return {
+                    "success": False,
+                    "database_type": "mongodb",
+                    "error": "This is a MongoDB database. Please provide a collection and aggregation pipeline, not SQL.",
+                }
+        return None
+
+    async def _run_single_query(self, adapter, db_type: Optional[str], query_obj: Any) -> dict[str, Any]:
+        if not isinstance(query_obj, dict):
+            return {"success": False, "database_type": db_type, "error": f"Query must be a JSON object, got {type(query_obj).__name__}."}
+        dialect_err = self._validate_dialect(db_type, query_obj)
+        if dialect_err is not None:
+            return dialect_err
+        res = await adapter.execute_query(query_obj)
+        if not res.get("success"):
+            err_msg = str(res.get("error", ""))
+            if any(term in err_msg.lower() for term in ("connect", "connection", "nonetype", "timed out")):
+                self.consecutive_connection_errors += 1
+        else:
+            self.consecutive_connection_errors = 0
+        return res
+
     @trace_tool(name="execute_database_query", component="tool.database.execute_query", step_type="database")
     async def execute_query(self, connection_id: str, query: Any) -> dict[str, Any]:
         """
-        Execute a read-only query directly against an authorized database connection.
+        Execute one query OR a batch list of read-only queries against an authorized database connection.
 
         - For PostgreSQL:
-            Provide a query object with SQL statement:
-            {"statement": "SELECT category, SUM(revenue) AS total_rev FROM sales GROUP BY category LIMIT 50"}
-            (Query must be a single read-only SELECT or WITH ... SELECT statement).
+            Single: {"statement": "SELECT category, SUM(revenue) AS total_rev FROM sales GROUP BY category LIMIT 50"}
+            Batch:  [{"statement": "SELECT ..."}, {"statement": "SELECT ..."}]
 
-         - For MongoDB:
-            Provide a query object with collection and aggregation pipeline:
-            {
-                "collection": "orders",
-                "pipeline": [
-                    {"$match": {"status": "completed"}},
-                    {"$group": {"_id": "$customer_id", "total": {"$sum": "$amount"}}},
-                    {"$sort": {"total": -1}},
-                    {"$limit": 20}
-                ]
-            }
+        - For MongoDB:
+            Single: {"collection": "orders", "pipeline": [{"$match": {"status": "completed"}}, {"$limit": 20}]}
+            Batch (run multiple collections in ONE call instead of looping 1 collection at a time):
+                    [{"collection": "orders", "pipeline": [...]}, {"collection": "users", "pipeline": [...]}]
         """
         if isinstance(query, str):
             try:
-                import json
                 query = json.loads(query)
             except Exception:
                 query = {"statement": query}
 
-        if not isinstance(query, dict):
-            return {"success": False, "error": f"Query must be a JSON object, got {type(query).__name__}."}
+        batch_queries: Optional[list] = None
+        if isinstance(query, list):
+            batch_queries = query
+        elif isinstance(query, dict) and isinstance(query.get("queries"), list):
+            batch_queries = query["queries"]
+
+        if batch_queries is not None:
+            if not batch_queries:
+                return {"success": False, "error": "Batch query list cannot be empty."}
+            if len(batch_queries) > _MAX_BATCH_QUERIES:
+                return {"success": False, "error": f"Too many queries in one batch ({len(batch_queries)} > {_MAX_BATCH_QUERIES})."}
+        elif not isinstance(query, dict):
+            return {"success": False, "error": f"Query must be a JSON object or list of objects, got {type(query).__name__}."}
 
         self.execute_query_count += 1
         if self.execute_query_count > self.max_execute_query_calls:
@@ -169,40 +275,78 @@ class DatabaseTools(AskUserMixin):
             return {"success": False, "error": str(exc)}
 
         db_type = conn_info.get("db_type")
+        canonical_id = conn_info.get("id") or conn_info.get("connection_id") or connection_id
 
-        if db_type == "postgresql":
-            if "pipeline" in query and "statement" not in query and "sql" not in query:
+        if batch_queries is not None:
+            sub_results = list(await asyncio.gather(*(self._run_single_query(adapter, db_type, q) for q in batch_queries)))
+            if self.consecutive_connection_errors >= 2:
                 return {
                     "success": False,
-                    "database_type": "postgresql",
-                    "error": "This is a PostgreSQL database. Please provide a SQL statement, not a MongoDB pipeline.",
-                }
-        elif db_type == "mongodb":
-            if ("statement" in query or "sql" in query) and "pipeline" not in query:
-                return {
-                    "success": False,
-                    "database_type": "mongodb",
-                    "error": "This is a MongoDB database. Please provide a collection and aggregation pipeline, not SQL.",
+                    "database_type": db_type,
+                    "error": (
+                        "Database connection error: the database appears unreachable or unavailable. "
+                        "Do NOT retry execute_query. Inform the user that the database connection could not be reached."
+                    ),
                 }
 
-        result = await adapter.execute_query(query)
+            labeled_results = []
+            total_rows = 0
+            any_success = False
+            for idx, (sub_q, sub_res) in enumerate(zip(batch_queries, sub_results)):
+                label = sub_q.get("collection") if isinstance(sub_q, dict) else None
+                labeled_results.append({"label": label or f"query_{idx + 1}", **sub_res})
+                if sub_res.get("success"):
+                    any_success = True
+                    rows = sub_res.get("rows") or []
+                    total_rows += int(sub_res.get("row_count", len(rows)) or 0)
+                    if rows:
+                        self.last_query_rows = list(rows)
+                        self.last_query_columns = list(sub_res.get("columns") or [])
 
-        if not result.get("success"):
+            self.query_history.append({
+                "connection_id": canonical_id,
+                "db_type": db_type,
+                "query": {"batch_count": len(batch_queries), "queries": batch_queries},
+                "success": any_success,
+                "row_count": total_rows,
+                "columns": [str(c) for c in (self.last_query_columns or [])[:12]],
+            })
+            if self.on_event:
+                status_msg = (
+                    f"Executed {len(batch_queries)} database queries ({total_rows} rows)"
+                    if any_success else "Batch database queries failed"
+                )
+                await self.on_event({
+                    "type": "database_query_executed",
+                    "message": status_msg,
+                    "connection_id": canonical_id,
+                    "db_type": db_type,
+                    "success": any_success,
+                    "row_count": total_rows,
+                })
+            out: dict[str, Any] = {
+                "success": any_success,
+                "database_type": db_type,
+                "batch": True,
+                "query_count": len(batch_queries),
+                "results": labeled_results,
+            }
+            if self.execute_query_count == self.max_execute_query_calls:
+                out["note"] = "Final query budget used. Formulate your final answer now using these results without calling execute_query again."
+            return out
+
+        result = await self._run_single_query(adapter, db_type, query)
+        if not result.get("success") and self.consecutive_connection_errors >= 2:
             err_msg = str(result.get("error", ""))
-            if any(term in err_msg.lower() for term in ("connect", "connection", "nonetype", "timed out")):
-                self.consecutive_connection_errors += 1
-                if self.consecutive_connection_errors >= 2:
-                    return {
-                        "success": False,
-                        "database_type": db_type,
-                        "error": (
-                            f"Database connection error: {err_msg}. "
-                            "The database appears unreachable or unavailable. "
-                            "Do NOT retry execute_query. Inform the user that the database connection could not be reached."
-                        ),
-                    }
-        else:
-            self.consecutive_connection_errors = 0
+            return {
+                "success": False,
+                "database_type": db_type,
+                "error": (
+                    f"Database connection error: {err_msg}. "
+                    "The database appears unreachable or unavailable. "
+                    "Do NOT retry execute_query. Inform the user that the database connection could not be reached."
+                ),
+            }
 
         if result.get("success"):
             rows = result.get("rows") or []
@@ -211,7 +355,7 @@ class DatabaseTools(AskUserMixin):
                 self.last_query_columns = list(result.get("columns") or [])
 
         self.query_history.append({
-            "connection_id": connection_id,
+            "connection_id": canonical_id,
             "db_type": db_type,
             "query": query,
             "success": result.get("success", False),
@@ -225,11 +369,17 @@ class DatabaseTools(AskUserMixin):
             await self.on_event({
                 "type": "database_query_executed",
                 "message": status_msg,
-                "connection_id": connection_id,
+                "connection_id": canonical_id,
                 "db_type": db_type,
                 "success": result.get("success", False),
                 "row_count": count,
             })
+
+        if self.execute_query_count == self.max_execute_query_calls and isinstance(result, dict):
+            result = {
+                **result,
+                "note": "Final query budget used. Formulate your final answer now using these results without calling execute_query again.",
+            }
 
         return result
 

@@ -16,7 +16,7 @@ from agents.thread_context import thread_context_brief
 from agents.timing import ToolCallTimer
 from llm_provider import LLMProvider, get_settings
 from tools.database.connection_manager import ConnectionManager
-from tools.database.database_tools import DatabaseTools
+from tools.database.database_tools import DatabaseTools, match_connection_entry
 from tools.orchestrator.models import DatabaseFindings, InvestigationCancelled
 
 try:
@@ -68,17 +68,20 @@ def _short_type(raw_type: Any) -> str:
     return t[:10]
 
 
-def format_compact_schema(schema: dict | None) -> str:
-    """Format {table: {col: type}} as compact `table(col:type,...)` lines."""
+def format_compact_schema(schema: dict | None, row_counts: dict | None = None) -> str:
+    """Format {table: {col: type}} as compact `table(col:type,...)` or `table[~N rows](col:type,...)` lines."""
     if not schema:
         return ""
+    counts = row_counts or {}
     lines = []
     for table_name, fields in schema.items():
+        rc = counts.get(table_name)
+        count_tag = f"[~{rc} rows]" if rc is not None else ""
         if isinstance(fields, dict) and fields:
             cols = ",".join(f"{col}:{_short_type(ftype)}" for col, ftype in fields.items())
-            lines.append(f"{table_name}({cols})")
+            lines.append(f"{table_name}{count_tag}({cols})")
         else:
-            lines.append(f"{table_name}()")
+            lines.append(f"{table_name}{count_tag}()")
     return "\n".join(lines)
 
 
@@ -143,7 +146,7 @@ class DatabaseAgent:
             tools=self._select_tools(connection_id=connection_id, objective=objective),
             system_message=get_system_message(self.direct_route, db_type=db_type),
             reflect_on_tool_use=False,
-            max_tool_iterations=5,
+            max_tool_iterations=6,
         )
 
     @trace_agent(name="database_agent_run", component="agent.database")
@@ -166,12 +169,12 @@ class DatabaseAgent:
         self.tools.ask_user_callback = ask_user
 
         constraints = constraints or {}
-        conn_info = None
-        if connection_id:
-            conn_info = next(
-                (c for c in self.tools.available_connections if c.get("connection_id") == connection_id),
-                None,
-            )
+        conn_info = match_connection_entry(self.tools.available_connections, connection_id)
+        if conn_info is not None:
+            connection_id = conn_info.get("connection_id") or connection_id
+        elif connection_id and self.tools.available_connections:
+            # Unrecognized raw reference across multiple connections: let the agent see the full connection list.
+            connection_id = None
 
         target_db_type = conn_info.get("db_type") if conn_info else None
         if not target_db_type and len(self.tools.available_connections) == 1:
@@ -192,7 +195,7 @@ class DatabaseAgent:
                 task_lines.append(f"Database: {conn_info.get('name')} ({conn_info.get('db_type')})")
                 schema = conn_info.get("schema")
                 if schema:
-                    task_lines.append(f"Schema:\n{format_compact_schema(schema)}")
+                    task_lines.append(f"Schema:\n{format_compact_schema(schema, conn_info.get('row_counts'))}")
                 elif conn_info.get("objects"):
                     task_lines.append(f"Tables/collections: {', '.join(conn_info['objects'][:30])}")
         else:
@@ -211,7 +214,7 @@ class DatabaseAgent:
                 c_schema = c.get("schema")
                 if c_schema:
                     task_lines.append(
-                        f"Schema[{c.get('connection_id')}]:\n{format_compact_schema(c_schema)}"
+                        f"Schema[{c.get('connection_id')}]:\n{format_compact_schema(c_schema, c.get('row_counts'))}"
                     )
 
         if constraints:
@@ -259,6 +262,9 @@ class DatabaseAgent:
         self.logger.info("database agent run took %.3fs", time.perf_counter() - run_start)
 
         summary, follow_up_questions = split_follow_up_questions(final_text)
+        if not summary and self.tools.query_history:
+            ok_runs = [q for q in self.tools.query_history if q.get("success")]
+            summary = f"Executed {len(ok_runs)} database query(s) returning {sum(int(q.get('row_count') or 0) for q in ok_runs)} row(s)."
         if not self.direct_route:
             follow_up_questions = []
         db_type = conn_info.get("db_type", "unknown") if conn_info else "unknown"

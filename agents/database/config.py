@@ -6,8 +6,9 @@ from config import get_settings
 _POSTGRES_RULES = """
 PostgreSQL rules:
 - Read-only SQL only (SELECT or WITH ... SELECT). Never run DDL/DML/transaction control.
-- Pass query as: {"statement": "SELECT ..."}.
+- Pass query as: {"statement": "SELECT ..."}, OR pass a batch list [{"statement": "..."}, ...] to run multiple queries in a single `execute_query` call.
 - Use LIMIT 50 for exploratory scans on large tables; omit arbitrary limits when asked for "all" records or on small tables (<500 rows).
+- Combine multi-table counts or overview metrics into ONE single SQL query (e.g., UNION ALL across tables, scalar subqueries, CTEs, or `pg_stat_user_tables`) or ONE batch list—never run separate sequential `execute_query` calls per table.
 """
 
 _MONGODB_RULES = """
@@ -15,12 +16,14 @@ MongoDB rules:
 - Read-only aggregation pipelines only: {"collection": "<name>", "pipeline": [{"$match": ...}, ...]}.
 - Use bare collection names (never db.collection) and never use $out, $merge, or admin commands.
 - Filter 'date' fields with ISO strings or {"$date": "..."}; group dates using $dateToString (%Y-%m-%d).
+- Do NOT make 1 `execute_query` call per collection! Cached collection row counts (~N rows) are already in Schema context. When querying multiple collections, pass a batch list `[{"collection": "c1", "pipeline": [...]}, {"collection": "c2", "pipeline": [...]}]` in ONE `execute_query` call (and use `$facet` for multiple aggregations on one collection).
 """
 
 _GENERAL_RULES = """
 Execution rules:
-- The database schema (tables/collections and columns/fields) is ALREADY in your task context—call `execute_query` immediately. Only call `inspect_schema` if a needed table/field is missing from context.
-- Base your answer strictly on rows returned by `execute_query`. Never repeat identical queries.
+- The database schema AND approximate row counts (`[~N rows]`) are ALREADY in your task context. Answer general overview / "basic information" requests directly from context or in 1–2 `execute_query` calls total (using a single combined SQL query or a batch query list—never sequential per-table/per-collection queries).
+- Call `execute_query` directly instead of `inspect_schema` unless a needed table/field is missing from context.
+- Base your answer strictly on context schema or rows returned by `execute_query`. Never repeat identical queries.
 - If a date-filtered query returns 0 rows, check adjacent dates or unfiltered data before concluding empty.
 - For charts (when requested and rows exist), call `propose_visualization` with exact columns from your query results.
 - For live dashboards (only when explicitly asked to build/create a dashboard): verify data exists via a lightweight `execute_query` first, then call `build_live_dashboard(connection_id, request)`.

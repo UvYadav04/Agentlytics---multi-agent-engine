@@ -10,6 +10,7 @@ from agents.thread_context import database_findings_artifacts, format_database_e
 from shared.services import DashboardService, FileSystemService, TableArtifactService, VisualizationService
 from tools.ask_user import AskUserMixin
 from tools.database.connection_manager import ConnectionManager
+from tools.database.database_tools import match_connection_entry
 from sandbox.path_resolver import InvalidArtifactIdError, get_parquet_path, validate_segment
 # from tools.hypothesis.hypothesis_tools import HypothesisTools
 # from tools.hypothesis.models import HypothesisResult
@@ -344,8 +345,11 @@ class OrchestratorTools(AskUserMixin):
         The Database Agent inspects schemas, writes and executes safe read-only queries or pipelines, and returns structured findings (and any created dashboards)."""
         constraints = constraints or {}
 
-        if not connection_id and len(self.database_connections) == 1:
-            connection_id = self.database_connections[0].get("connection_id")
+        matched_conn = match_connection_entry(self.database_connections, connection_id)
+        if matched_conn is not None:
+            connection_id = matched_conn.get("connection_id")
+        elif connection_id and self.database_connections:
+            connection_id = None
 
         connection_manager = self._get_connection_manager()
         agent = DatabaseAgent(
