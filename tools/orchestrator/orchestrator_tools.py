@@ -6,6 +6,7 @@ from rapidfuzz import fuzz
 from agents.database import DatabaseAgent
 from agents.document import DocumentAgent
 from agents.tabular import TabularAgent
+from agents.thread_context import database_findings_artifacts, format_database_executed
 from shared.services import DashboardService, FileSystemService, TableArtifactService, VisualizationService
 from tools.ask_user import AskUserMixin
 from tools.database.connection_manager import ConnectionManager
@@ -199,6 +200,7 @@ class OrchestratorTools(AskUserMixin):
         summary: str,
         files_used: list,
         created_artifacts: list[dict],
+        executed: Optional[str] = None,
     ) -> None:
         if isinstance(self.thread_context, dict):
             raw_recent = self.thread_context.get("recent_turns")
@@ -223,17 +225,25 @@ class OrchestratorTools(AskUserMixin):
                 for a in (created_artifacts or [])
                 if a.get("id")
             ]
-            bucket = turns_map.setdefault(agent_name, [])
-            bucket.append({
+            entry = {
                 "query": objective,
                 "summary": compact_summary,
                 "files_used": list(files_used or []),
                 "artifacts_created": in_mem_artifacts,
-            })
+            }
+            if executed:
+                entry["executed"] = executed
+            bucket = turns_map.setdefault(agent_name, [])
+            bucket.append(entry)
 
         if self.on_agent_complete is not None:
             self.on_agent_complete(
-                agent_name, objective, summary or "", list(files_used or []), list(created_artifacts or []),
+                agent_name,
+                objective,
+                summary or "",
+                list(files_used or []),
+                list(created_artifacts or []),
+                executed=executed,
             )
 
     async def invoke_tabular_agent(
@@ -351,8 +361,18 @@ class OrchestratorTools(AskUserMixin):
             connection_id=connection_id,
             constraints=constraints,
             on_event=self.on_event,
+            thread_context=self.thread_context,
             cancel_check=self.cancel_check,
             ask_user=self.ask_user_callback,
+        )
+
+        self._record_agent_turn(
+            "database",
+            objective,
+            result.summary,
+            [],
+            database_findings_artifacts(result),
+            executed=format_database_executed(getattr(result, "query_results", None)),
         )
 
         self.result_collector.add_database_findings(

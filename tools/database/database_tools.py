@@ -216,6 +216,7 @@ class DatabaseTools(AskUserMixin):
             "query": query,
             "success": result.get("success", False),
             "row_count": result.get("row_count", 0),
+            "columns": [str(c) for c in (result.get("columns") or [])[:12]],
         })
 
         if self.on_event:

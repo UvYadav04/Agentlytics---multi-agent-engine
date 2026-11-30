@@ -1,4 +1,53 @@
+import json
+
 _LEGACY_RESPONSE_MAX_CHARS = 400
+_MAX_EXECUTED_QUERY_CHARS = 240
+
+
+def format_database_executed(query_results: list[dict] | None) -> str:
+    """Format executed DB queries into a compact `query -> aggregated result` string."""
+    if not query_results:
+        return ""
+    successful = [q for q in query_results if isinstance(q, dict) and q.get("success")]
+    chosen = successful[-1] if successful else (query_results[-1] if isinstance(query_results[-1], dict) else None)
+    if not chosen:
+        return ""
+    raw_q = chosen.get("query")
+    if isinstance(raw_q, dict):
+        if "statement" in raw_q and len(raw_q) == 1:
+            q_str = str(raw_q["statement"])
+        elif "sql" in raw_q and len(raw_q) == 1:
+            q_str = str(raw_q["sql"])
+        else:
+            q_str = json.dumps(raw_q, separators=(",", ":"), default=str)
+    else:
+        q_str = str(raw_q or "")
+    q_str = " ".join(q_str.split())
+    if len(q_str) > _MAX_EXECUTED_QUERY_CHARS:
+        q_str = q_str[:_MAX_EXECUTED_QUERY_CHARS - 3].rstrip() + "..."
+    if chosen.get("success"):
+        row_count = chosen.get("row_count", 0)
+        cols = chosen.get("columns") or []
+        col_part = f" (cols: {', '.join(str(c) for c in cols[:8])})" if cols else ""
+        return f"{q_str} -> {row_count} rows{col_part}"
+    return f"{q_str} -> failed"
+
+
+def database_findings_artifacts(findings) -> list[dict]:
+    items: list[dict] = []
+    seen: set[str] = set()
+    for chart in getattr(findings, "charts", None) or []:
+        cid = chart.get("chart_id") or chart.get("location") or chart.get("title")
+        if cid and cid not in seen:
+            seen.add(cid)
+            items.append({"id": cid, "kind": "chart", "title": chart.get("title") or ""})
+    for dash in getattr(findings, "dashboards", None) or []:
+        if isinstance(dash, dict):
+            did = dash.get("dashboard_id") or dash.get("title")
+            if did and did not in seen:
+                seen.add(did)
+                items.append({"id": did, "kind": "dashboard", "title": dash.get("title") or "Live dashboard"})
+    return items
 
 
 def _compact_text(text: str, limit: int) -> str:
@@ -52,6 +101,9 @@ def thread_context_brief(thread_context: dict | None, agent: str = "orchestrator
             if not turn_summary:
                 turn_summary = _compact_text(turn.get("response", ""), _LEGACY_RESPONSE_MAX_CHARS)
             entry = f"- Query {idx}: {turn.get('query', '')} -> {turn_summary}"
+            executed = (turn.get("executed") or "").strip()
+            if executed:
+                entry += f" | executed: {executed}"
             files_used = turn.get("files_used") or []
             artifacts_created = turn.get("artifacts_created") or []
             if files_used:

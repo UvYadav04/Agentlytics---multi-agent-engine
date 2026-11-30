@@ -33,6 +33,55 @@ _VIZ_REQUEST_RE = re.compile(
 _DASHBOARD_REQUEST_RE = re.compile(r"\bdashboard\b", re.IGNORECASE)
 
 
+_TYPE_ALIASES = (
+    ("timestamp", "date"),
+    ("datetime", "date"),
+    ("date", "date"),
+    ("character varying", "str"),
+    ("varchar", "str"),
+    ("text", "str"),
+    ("string", "str"),
+    ("uuid", "str"),
+    ("bigint", "int"),
+    ("smallint", "int"),
+    ("integer", "int"),
+    ("int", "int"),
+    ("double", "float"),
+    ("numeric", "float"),
+    ("decimal", "float"),
+    ("float", "float"),
+    ("real", "float"),
+    ("number", "float"),
+    ("boolean", "bool"),
+    ("bool", "bool"),
+    ("json", "json"),
+    ("object", "json"),
+    ("array", "arr"),
+)
+
+
+def _short_type(raw_type: Any) -> str:
+    t = str(raw_type or "str").strip().lower()
+    for prefix, short in _TYPE_ALIASES:
+        if t.startswith(prefix) or prefix in t:
+            return short
+    return t[:10]
+
+
+def format_compact_schema(schema: dict | None) -> str:
+    """Format {table: {col: type}} as compact `table(col:type,...)` lines."""
+    if not schema:
+        return ""
+    lines = []
+    for table_name, fields in schema.items():
+        if isinstance(fields, dict) and fields:
+            cols = ",".join(f"{col}:{_short_type(ftype)}" for col, ftype in fields.items())
+            lines.append(f"{table_name}({cols})")
+        else:
+            lines.append(f"{table_name}()")
+    return "\n".join(lines)
+
+
 class DatabaseAgent:
     def __init__(
         self,
@@ -143,7 +192,7 @@ class DatabaseAgent:
                 task_lines.append(f"Database: {conn_info.get('name')} ({conn_info.get('db_type')})")
                 schema = conn_info.get("schema")
                 if schema:
-                    task_lines.append(f"Schema: {json.dumps(schema, separators=(',', ':'))}")
+                    task_lines.append(f"Schema:\n{format_compact_schema(schema)}")
                 elif conn_info.get("objects"):
                     task_lines.append(f"Tables/collections: {', '.join(conn_info['objects'][:30])}")
         else:
@@ -162,13 +211,14 @@ class DatabaseAgent:
                 c_schema = c.get("schema")
                 if c_schema:
                     task_lines.append(
-                        f"Schema[{c.get('connection_id')}]: {json.dumps(c_schema, separators=(',', ':'))}"
+                        f"Schema[{c.get('connection_id')}]:\n{format_compact_schema(c_schema)}"
                     )
 
         if constraints:
             task_lines.append(f"Constraints: {constraints}")
-        if thread_context:
-            task_lines.append(thread_context_brief(thread_context))
+        brief = thread_context_brief(thread_context, agent="database")
+        if brief:
+            task_lines.append(brief)
 
         task = "\n".join(task_lines)
         self.logger.info("objective sent to database agent: %s", task)
