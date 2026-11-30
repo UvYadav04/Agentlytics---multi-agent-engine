@@ -213,7 +213,7 @@ class TabularTools(AskUserMixin):
     async def run_python(
         self,
         code: str,
-        file_ids: list,
+        file_ids: Optional[list] = None,
         visualizations: Optional[list[dict]] = None,
         dashboard_title: Optional[str] = None,
     ) -> dict:
@@ -259,6 +259,9 @@ class TabularTools(AskUserMixin):
                     "Do not repeat identical code. Either fix the error or synthesize your findings from existing data."
                 ),
             }
+
+        if not file_ids:
+            file_ids = list(self.assigned_files.keys())
 
         for file_id in file_ids:
             self._check_assigned(file_id)

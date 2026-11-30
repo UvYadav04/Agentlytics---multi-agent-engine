@@ -87,7 +87,14 @@ def classify_llm_error(exc: Exception) -> LLMErrorInfo:
             ),
         )
 
-    if "Connection" in name or "Timeout" in name or status in (502, 503, 504):
+    if "Timeout" in name or "timed out" in message:
+        return LLMErrorInfo(
+            kind="timeout",
+            retryable=True,
+            user_message="The AI provider timed out - retrying or switching providers.",
+        )
+
+    if "Connection" in name or status in (502, 503, 504):
         return LLMErrorInfo(
             kind="connection",
             retryable=True,

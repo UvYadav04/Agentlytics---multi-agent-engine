@@ -27,11 +27,15 @@ class RetryingChatCompletionClient(ChatCompletionClient):
         max_attempts: int = 2,
         base_delay_s: float = 0.5,
         max_retry_delay_s: float = MAX_RETRY_DELAY_S,
+        close_inner: bool = True,
+        retry_on_timeout: bool = True,
     ):
         self._inner = inner
         self._max_attempts = max_attempts
         self._base_delay_s = base_delay_s
         self._max_retry_delay_s = max_retry_delay_s
+        self._close_inner = close_inner
+        self._retry_on_timeout = retry_on_timeout
 
     async def create(self, messages, *, tools=[], tool_choice="auto", json_output=None,
                       extra_create_args={}, cancellation_token=None) -> CreateResult:
@@ -45,6 +49,9 @@ class RetryingChatCompletionClient(ChatCompletionClient):
             except Exception as exc:
                 last_exc = exc
                 info = classify_llm_error(exc)
+                if info.kind == "timeout" and not self._retry_on_timeout:
+                    logger.warning("llm call timed out, skipping retry to fail over immediately: %s", exc)
+                    raise
                 if not info.retryable or attempt == self._max_attempts:
                     if info.retryable:
                         logger.warning(
@@ -78,7 +85,8 @@ class RetryingChatCompletionClient(ChatCompletionClient):
             yield chunk
 
     async def close(self) -> None:
-        await self._inner.close()
+        if self._close_inner:
+            await self._inner.close()
 
     def actual_usage(self) -> RequestUsage:
         return self._inner.actual_usage()
