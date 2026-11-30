@@ -1,5 +1,6 @@
 import json
 import logging
+import re
 import time
 from datetime import datetime, timezone
 from typing import Any, Optional
@@ -23,6 +24,13 @@ try:
 except Exception:
     def trace_agent(*args, **kwargs):
         return lambda fn: fn
+
+
+_VIZ_REQUEST_RE = re.compile(
+    r"\b(?:chart|plot|graph|visuali[sz]e|visuali[sz]ation|diagram|histogram|pie|heatmap|scatter|timeline|bar\s+chart|line\s+chart|dashboard)\b",
+    re.IGNORECASE,
+)
+_DASHBOARD_REQUEST_RE = re.compile(r"\bdashboard\b", re.IGNORECASE)
 
 
 class DatabaseAgent:
@@ -56,25 +64,37 @@ class DatabaseAgent:
         target_model = model or model_config.get("model")
         configured_fallback = get_settings().get("FALLBACK_LLM_PROVIDER")
         fallback_provider = configured_fallback or ("deepinfra" if target_provider != "deepinfra" else "groq")
-        client = LLMProvider(
+        self.model_client = LLMProvider(
             target_provider, fallback_provider=fallback_provider,
         ).get_client(target_model)
 
-        self.agent = AssistantAgent(
+        self.agent = self._build_agent()
+
+    def _select_tools(self, connection_id: Optional[str] = None, objective: str = "") -> list:
+        selected = []
+        if not connection_id:
+            selected.append(self.tools.list_available_connections)
+        selected.extend([self.tools.inspect_schema, self.tools.execute_query])
+        if _VIZ_REQUEST_RE.search(objective or ""):
+            selected.extend([self.tools.propose_visualization, self.tools.create_visualization])
+        if _DASHBOARD_REQUEST_RE.search(objective or ""):
+            selected.append(self.tools.build_live_dashboard)
+        selected.append(self.tools.ask_user)
+        return selected
+
+    def _build_agent(
+        self,
+        connection_id: Optional[str] = None,
+        objective: str = "",
+        db_type: Optional[str] = None,
+    ) -> AssistantAgent:
+        return AssistantAgent(
             name="database_agent",
-            model_client=client,
-            tools=[
-                self.tools.list_available_connections,
-                self.tools.inspect_schema,
-                self.tools.execute_query,
-                self.tools.propose_visualization,
-                self.tools.create_visualization,
-                self.tools.build_live_dashboard,
-                self.tools.ask_user,
-            ],
-            system_message=get_system_message(direct_route),
+            model_client=self.model_client,
+            tools=self._select_tools(connection_id=connection_id, objective=objective),
+            system_message=get_system_message(self.direct_route, db_type=db_type),
             reflect_on_tool_use=False,
-            max_tool_iterations=10,
+            max_tool_iterations=5,
         )
 
     @trace_agent(name="database_agent_run", component="agent.database")
@@ -88,7 +108,6 @@ class DatabaseAgent:
         cancel_check=None,
         ask_user=None,
     ) -> DatabaseFindings:
-        await self.agent.on_reset(CancellationToken())
         self.tools.charts_proposed = []
         self.tools.dashboards_created = []
         self.tools.query_history = []
@@ -105,40 +124,51 @@ class DatabaseAgent:
                 None,
             )
 
+        target_db_type = conn_info.get("db_type") if conn_info else None
+        if not target_db_type and len(self.tools.available_connections) == 1:
+            target_db_type = self.tools.available_connections[0].get("db_type")
+
+        self.agent = self._build_agent(
+            connection_id=connection_id, objective=objective, db_type=target_db_type,
+        )
+
         now_utc = datetime.now(timezone.utc)
         task_lines = [
-            f"Current date & time: {now_utc.strftime('%Y-%m-%d %H:%M:%S UTC')} (Current Year: {now_utc.year}, Month: {now_utc.strftime('%B')})",
+            f"Date: {now_utc.strftime('%Y-%m-%d')} UTC",
             f"Objective: {objective}",
         ]
         if connection_id:
             task_lines.append(f"Target connection_id: {connection_id}")
             if conn_info:
-                task_lines.append(f"Database Name: {conn_info.get('name')}")
-                task_lines.append(f"Database Type: {conn_info.get('db_type')}")
-                objects = conn_info.get("objects", [])
-                if objects:
-                    task_lines.append(f"Known tables/collections: {', '.join(objects[:30])}")
+                task_lines.append(f"Database: {conn_info.get('name')} ({conn_info.get('db_type')})")
                 schema = conn_info.get("schema")
                 if schema:
-                    task_lines.append(
-                        f"Database Schema (tables/collections and their columns/fields with data types):\n{json.dumps(schema, indent=2)}"
-                    )
+                    task_lines.append(f"Schema: {json.dumps(schema, separators=(',', ':'))}")
+                elif conn_info.get("objects"):
+                    task_lines.append(f"Tables/collections: {', '.join(conn_info['objects'][:30])}")
         else:
             connections = self.tools.list_available_connections()
-            task_lines.append(
-                f"Available database connections - use these connection_id and table/collection names directly: {connections}"
-            )
+            compact_conns = [
+                {
+                    "connection_id": c.get("connection_id"),
+                    "name": c.get("name"),
+                    "db_type": c.get("db_type"),
+                    "database": c.get("database"),
+                }
+                for c in connections
+            ]
+            task_lines.append(f"Connections: {json.dumps(compact_conns, separators=(',', ':'))}")
             for c in connections:
                 c_schema = c.get("schema")
                 if c_schema:
                     task_lines.append(
-                        f"Database Schema for connection '{c.get('name')}' (connection_id='{c.get('connection_id')}'):\n{json.dumps(c_schema, indent=2)}"
+                        f"Schema[{c.get('connection_id')}]: {json.dumps(c_schema, separators=(',', ':'))}"
                     )
 
         if constraints:
             task_lines.append(f"Constraints: {constraints}")
         if thread_context:
-            task_lines.append(f"{thread_context_brief(thread_context)}")
+            task_lines.append(thread_context_brief(thread_context))
 
         task = "\n".join(task_lines)
         self.logger.info("objective sent to database agent: %s", task)

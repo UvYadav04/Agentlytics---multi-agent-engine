@@ -36,7 +36,7 @@ except Exception:
 
 _AGENT_NAME = "orchestrator_agent"
 
-_MAX_TOOL_ITERATIONS = 8
+_MAX_TOOL_ITERATIONS = 6
 
 _tracer = get_tracer("analyzerEngine.orchestrator")
 _meter = get_meter("analyzerEngine.orchestrator")
@@ -166,6 +166,15 @@ class OrchestratorAgent:
             for name in capabilities.all_tool_names()
         }
 
+    @staticmethod
+    def _format_uploaded(uploaded_at) -> str:
+        if uploaded_at is None:
+            return ""
+        if isinstance(uploaded_at, datetime):
+            return uploaded_at.date().isoformat()
+        raw = str(uploaded_at).strip()
+        return raw[:10] if len(raw) >= 10 else raw
+
     @trace_agent(name="orchestrator_agent_run", component="agent.orchestrator")
     async def run(
         self,
@@ -177,6 +186,7 @@ class OrchestratorAgent:
         cancel_check=None,
         ask_user=None,
         database_connections: list = None,
+        mentioned_file_ids: list = None,
     ) -> OrchestratorResult:
         constraints = constraints or {}
         self.tools.workspace_id = workspace_id
@@ -190,24 +200,30 @@ class OrchestratorAgent:
         self.tools.ask_user_callback = ask_user
         self.tools.database_connections = database_connections or []
 
-        task = (
-            f"Objective: {objective}\n"
-            f"Workspace: {workspace_id}\n"
-            f"Constraints: {constraints}\n\n"
-            f"{thread_context_brief(thread_context)}\n\n"
-            f"{self._context_brief()}"
+        tool_names = capabilities.select_orchestrator_tools(
+            self.tools.catalog,
+            database_connections=database_connections,
+            objective=objective,
         )
+
+        task_parts = [f"Objective: {objective}"]
+        if mentioned_file_ids:
+            task_parts.append(f"Mentioned files: {mentioned_file_ids}")
+        if "list_files" in tool_names:
+            task_parts.append(f"Workspace: {workspace_id}")
+        if constraints:
+            task_parts.append(f"Constraints: {constraints}")
+        thread_brief = thread_context_brief(thread_context)
+        if thread_brief:
+            task_parts.append(thread_brief)
+        task_parts.append(self._context_brief())
+        task = "\n\n".join(task_parts)
         self.logger.info("objective sent to agent: %s", task)
 
         run_start = time.perf_counter()
         tool_timer = ToolCallTimer(self.logger)
         final_text = ""
 
-        tool_names = capabilities.select_orchestrator_tools(
-            self.tools.catalog,
-            database_connections=database_connections,
-            objective=objective,
-        )
         self.logger.info(
             "orchestrator run: exposing %d tools (%s)",
             len(tool_names), ", ".join(tool_names),
@@ -270,51 +286,51 @@ class OrchestratorAgent:
             follow_up_questions=follow_up_questions,
         )
 
-    def _context_brief(self, max_files: int = 15, max_columns: int = 10) -> str:
+    def _context_brief(self, max_files: int = 15, max_columns: int = 12) -> str:
         now = datetime.now(timezone.utc)
-        lines = [f"Today's date: {now.date().isoformat()} ({now.strftime('%A')}, UTC)."]
+        lines = [f"Today: {now.date().isoformat()} ({now.strftime('%A')}), UTC."]
 
         user_info = self.tools.memory.recall_all()
         if user_info:
-            lines.append("Known standing user preferences/facts (from recall_user_info):")
-            lines.extend(f"- {fact}" for fact in user_info)
-        else:
-            lines.append("No standing user preferences/facts saved yet.")
+            lines.append("User preferences:")
+            lines.extend(f"- {fact}" for fact in user_info[-15:])
 
         entries = self.tools.catalog.browsable()
-        if not entries:
-            lines.append("Workspace files: none uploaded yet.")
-        else:
+        if entries:
             shown = entries[:max_files]
-            lines.append(f"Workspace files ({len(entries)} total, from list_files):")
+            lines.append(f"Workspace files ({len(entries)} total):")
             for e in shown:
-                detail = f"- {e.filename} [file_id={e.file_id}, type={e.file_type}"
-                if e.row_count is not None:
-                    detail += f", {e.row_count} rows"
-                if e.page_count is not None:
-                    detail += f", {e.page_count} pages"
-                detail += "]"
-                if e.columns:
+                parts = [f"id={e.file_id}", f"type={e.file_type}"]
+                uploaded = self._format_uploaded(getattr(e, "uploaded_at", None))
+                if uploaded:
+                    parts.append(f"uploaded={uploaded}")
+                if e.file_type in ("pdf", "txt"):
+                    if e.page_count is not None:
+                        parts.append(f"pages={e.page_count}")
+                else:
+                    if e.row_count is not None:
+                        parts.append(f"rows={e.row_count}")
+                detail = f"- {e.filename} [{', '.join(parts)}]"
+                if e.columns and e.file_type not in ("pdf", "txt"):
                     cols = e.columns[:max_columns]
                     col_str = ", ".join(cols)
                     if len(e.columns) > max_columns:
                         col_str += f", ... (+{len(e.columns) - max_columns} more)"
-                    detail += f" columns: {col_str}"
+                    detail += f" cols: {col_str}"
                 lines.append(detail)
             if len(entries) > max_files:
                 lines.append(
-                    f"... and {len(entries) - max_files} more files not shown here - call "
-                    "list_files/search_files if you need to see them."
+                    f"... (+{len(entries) - max_files} more; call list_files/search_files if needed)"
                 )
 
         connections = self.tools.database_connections or []
         if connections:
-            lines.append("Connected databases (live; ALWAYS use invoke_database_agent for all queries, analysis, AND live dashboard requests):")
+            lines.append("DB connections (use invoke_database_agent for all DB queries & live dashboards):")
             for c in connections:
                 objects = c.get("objects") or []
-                shown = ", ".join(objects[:max_columns])
-                if len(objects) > max_columns:
-                    shown += f", ... (+{len(objects) - max_columns} more)"
+                shown = ", ".join(objects[:10])
+                if len(objects) > 10:
+                    shown += f", ... (+{len(objects) - 10} more)"
                 lines.append(
                     f"- {c['name']} [connection_id={c['connection_id']}, type={c['db_type']}, "
                     f"database={c.get('database') or 'multiple'}] tables: {shown or 'unknown'}"
