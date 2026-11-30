@@ -40,6 +40,9 @@ line, nothing else.
 """
 
 
+_KEEP_CHUNK_META_KEYS = ("page", "section", "chunk_index", "table_ref")
+
+
 class DocumentTools(AskUserMixin):
     def __init__(self, assigned_files: list, vector_store, reranker=None, llm_provider=None, file_service=None):
         self.assigned_file_ids = [f.file_id for f in assigned_files]
@@ -48,6 +51,12 @@ class DocumentTools(AskUserMixin):
         self.reranker = reranker
         self.llm_provider = llm_provider or LLMProvider()
         self.file_service = file_service
+        self._chunk_cache: dict[str, ChunkResult] = {}
+        self._seen_chunk_ids: set[str] = set()
+
+    def reset_run_cache(self) -> None:
+        self._chunk_cache.clear()
+        self._seen_chunk_ids.clear()
 
     def _scoped_file_ids(self, file_ids: list = None) -> list:
         if not file_ids:
@@ -56,9 +65,10 @@ class DocumentTools(AskUserMixin):
         return scoped if scoped else self.assigned_file_ids
 
     def _to_result(self, chunk) -> ChunkResult:
-        meta = dict(chunk.metadata)
-        score = meta.pop("score", 0.0)
-        return ChunkResult(chunk_id=chunk.chunk_id, file_id=chunk.file_id, text=chunk.text, score=score, metadata=meta)
+        raw_meta = dict(chunk.metadata or {})
+        score = raw_meta.pop("score", 0.0)
+        slim_meta = {k: raw_meta[k] for k in _KEEP_CHUNK_META_KEYS if k in raw_meta and raw_meta[k] is not None}
+        return ChunkResult(chunk_id=chunk.chunk_id, file_id=chunk.file_id, text=chunk.text, score=score, metadata=slim_meta)
 
     def _vector_call(self, op_name: str, fn):
         try:
@@ -108,13 +118,12 @@ class DocumentTools(AskUserMixin):
         return [line.strip("- ").strip() for line in response.strip().splitlines() if line.strip()]
 
     @trace_tool(name="search_documents", component="tool.document.search", step_type="retriever")
-    def search_documents(self, query: str, file_ids: list = None, top_k: int = 8) -> list:
+    def search_documents(self, query: str, file_ids: list = None, top_k: int = 5) -> list:
         """Semantic search across assigned files (or a subset via file_ids) for chunks relevant
-        to query. Call this first for most objectives - it's the main way to find relevant text.
-        Returns up to top_k ChunkResults (chunk_id, file_id, text, score, metadata)."""
+        to query. Call this first for most objectives - returns up to top_k ChunkResults."""
         scoped = self._scoped_file_ids(file_ids)
         filters = {"file_id": {"$in": scoped}}
-        fetch_k = top_k * 3 if self.reranker else top_k
+        fetch_k = top_k * 2 if self.reranker else top_k
 
         query_start = time.perf_counter()
         chunks = self._vector_call(
@@ -140,20 +149,39 @@ class DocumentTools(AskUserMixin):
             "search_documents took %.3fs (vector_query=%.3fs, rerank=%.3fs, fetch_k=%d, top_k=%d)",
             query_s + rerank_s, query_s, rerank_s, fetch_k, top_k,
         )
-        return [self._to_result(c) for c in chunks[:top_k]]
+        out = []
+        for c in chunks[:top_k]:
+            res = self._to_result(c)
+            self._chunk_cache[res.chunk_id] = res
+            if res.chunk_id in self._seen_chunk_ids:
+                out.append(ChunkResult(
+                    chunk_id=res.chunk_id,
+                    file_id=res.file_id,
+                    text="[Already retrieved earlier in this run - reuse the earlier chunk text]",
+                    score=res.score,
+                    metadata=res.metadata,
+                ))
+            else:
+                self._seen_chunk_ids.add(res.chunk_id)
+                out.append(res)
+        return out
 
-    def search_within_file(self, file_id: str, query: str, top_k: int = 8) -> list:
+    def search_within_file(self, file_id: str, query: str, top_k: int = 5) -> list:
         """Semantic search restricted to one file. Use this instead of search_documents when the
         objective already tells you which document to look in."""
         return self.search_documents(query, file_ids=[file_id], top_k=top_k)
 
     def get_chunk(self, chunk_id: str) -> ChunkResult:
-        """Fetch one chunk by its exact chunk_id. Use this to re-read a chunk you already found
-        (e.g. from a search result) instead of searching again."""
+        """Fetch one chunk by its exact chunk_id."""
+        cached = self._chunk_cache.get(chunk_id)
+        if cached is not None:
+            return cached
         results = self._vector_call("get_chunk", lambda: self.vector_store.get_by_id([chunk_id]))
         if not results:
             raise ValueError(f"chunk_id '{chunk_id}' not found")
-        return self._to_result(results[0])
+        res = self._to_result(results[0])
+        self._chunk_cache[chunk_id] = res
+        return res
 
     def get_surrounding_chunks(self, chunk_id: str, window: int = 1) -> list:
         """Fetch the chunks immediately before/after a chunk_id (up to window chunks on each

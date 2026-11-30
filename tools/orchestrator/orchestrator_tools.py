@@ -381,10 +381,17 @@ class OrchestratorTools(AskUserMixin):
         agent = DocumentAgent(assigned_files, vector_store=vector_store, reranker=self._get_reranker(), file_service=self.file_service)
         result = await agent.run(
             objective, constraints, on_event=self.on_event, metadata_brief=metadata_brief,
-            cancel_check=self.cancel_check, ask_user=self.ask_user_callback,
+            thread_context=self.thread_context, cancel_check=self.cancel_check, ask_user=self.ask_user_callback,
         )
+        files_used = [f.file_id for f in assigned_files]
+        doc_artifacts = [
+            {"id": ref, "kind": "table", "title": ""}
+            for ref in (getattr(result, "artifact_refs", None) or [])
+            if ref
+        ]
+        self._record_agent_turn("document", objective, result.summary, files_used, doc_artifacts)
         self.result_collector.add_document_findings(
-            result, "invoke_document_agent", [f.file_id for f in assigned_files],
+            result, "invoke_document_agent", files_used,
         )
         self._record_event("document", objective, result)
         return result

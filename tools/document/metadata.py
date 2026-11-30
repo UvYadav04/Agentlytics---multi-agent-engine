@@ -1,10 +1,13 @@
 import logging
+from collections import OrderedDict
 
 from tools.document.token_estimate import estimate_tokens
 
 logger = logging.getLogger("tools.document.metadata")
 
 _MAX_SECTIONS_SHOWN = 20
+_METADATA_BRIEF_CACHE: OrderedDict[tuple, str] = OrderedDict()
+_METADATA_BRIEF_CACHE_MAX = 256
 
 
 def build_document_metadata_brief(catalog, vector_store, file_ids: list) -> str:
@@ -14,6 +17,18 @@ def build_document_metadata_brief(catalog, vector_store, file_ids: list) -> str:
     blocks = []
     for file_id in file_ids:
         entry = catalog.entries.get(file_id) if catalog is not None else None
+        cache_key = (
+            id(vector_store),
+            file_id,
+            str(getattr(entry, "uploaded_at", "")),
+            getattr(entry, "size_bytes", None),
+        )
+        cached_block = _METADATA_BRIEF_CACHE.get(cache_key)
+        if cached_block is not None:
+            _METADATA_BRIEF_CACHE.move_to_end(cache_key)
+            blocks.append(cached_block)
+            continue
+
         vector_error = False
         try:
             chunks = vector_store.get_by_filter({"file_id": file_id})
@@ -53,6 +68,11 @@ def build_document_metadata_brief(catalog, vector_store, file_ids: list) -> str:
             else:
                 lines.append("  section_headings: none detected")
 
-        blocks.append("\n".join(lines))
+        block = "\n".join(lines)
+        if not vector_error:
+            _METADATA_BRIEF_CACHE[cache_key] = block
+            if len(_METADATA_BRIEF_CACHE) > _METADATA_BRIEF_CACHE_MAX:
+                _METADATA_BRIEF_CACHE.popitem(last=False)
+        blocks.append(block)
 
     return "\n".join(blocks)
