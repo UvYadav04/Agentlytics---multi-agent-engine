@@ -78,7 +78,7 @@ class TabularAgent:
             tools=self._select_tools(objective=objective),
             system_message=get_system_message(self.direct_route),
             reflect_on_tool_use=False,
-            max_tool_iterations=4,
+            max_tool_iterations=6,
         )
 
     @trace_agent(name="tabular_agent_run", component="agent.tabular")
@@ -94,6 +94,7 @@ class TabularAgent:
         self.tools.ask_user_callback = ask_user
         self.tools.run_python_count = 0
         self.tools.last_run_python_error = None
+        self.tools.last_run_python_stdout = None
 
         self.agent = self._build_agent(objective=objective)
 
@@ -122,9 +123,9 @@ class TabularAgent:
             async for event in stream:
                 if not hasattr(event, "messages"):
                     if type(event).__name__ == "ToolCallRequestEvent":
-                        if any(getattr(c, "name", None) == "run_python" for c in getattr(event, "content", [])) and self.tools.run_python_count >= self.tools.max_run_python_calls:
+                        if any(getattr(c, "name", None) == "run_python" for c in getattr(event, "content", [])) and self.tools.run_python_count >= self.tools.max_run_python_calls + 1:
                             self.logger.warning(
-                                "tabular agent attempted run_python beyond limit (%d/%d), stopping stream",
+                                "tabular agent attempted run_python well beyond limit (%d/%d), stopping stream",
                                 self.tools.run_python_count, self.tools.max_run_python_calls,
                             )
                             await stream.aclose()
@@ -163,7 +164,10 @@ class TabularAgent:
             chart_titles = [c.get("title") for c in self.tools.charts_created if c.get("title")]
             summary = f"Generated {len(self.tools.charts_created)} chart(s): {', '.join(chart_titles)}."
         elif not summary and self.tools.saved_artifacts:
-            summary = f"Computed and saved data table(s): {', '.join(self.tools.saved_artifacts.keys())}."
+            stdout_note = f"\n\nComputed output:\n{self.tools.last_run_python_stdout[:3000]}" if self.tools.last_run_python_stdout else ""
+            summary = f"Computed and saved data table(s): {', '.join(self.tools.saved_artifacts.keys())}.{stdout_note}"
+        elif not summary and self.tools.last_run_python_stdout:
+            summary = f"Computed output from tabular script:\n{self.tools.last_run_python_stdout[:4000]}"
         return TabularFindings(
             summary=summary,
             artifact_refs=real_refs + chart_locations,
@@ -214,7 +218,14 @@ class TabularAgent:
             code = args.get("code")
             if code:
                 self.last_transform_script = code
-                self.last_transform_file_ids = args.get("file_ids") or []
+                raw_fids = args.get("file_ids") or []
+                if isinstance(raw_fids, str):
+                    try:
+                        parsed_fids = json.loads(raw_fids)
+                        raw_fids = parsed_fids if isinstance(parsed_fids, list) else [raw_fids]
+                    except Exception:
+                        raw_fids = [raw_fids]
+                self.last_transform_file_ids = raw_fids
 
     @staticmethod
     def _transcript_line(event) -> str:

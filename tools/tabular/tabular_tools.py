@@ -10,6 +10,7 @@ from typing import Optional
 from sandbox.path_resolver import get_parquet_path, get_table_path, new_artifact_id
 from shared.services import DashboardService, FileSystemService, TableArtifactService, VisualizationService
 from tools.ask_user import AskUserMixin
+from tools.coercion import CoercedDictList, CoercedList, CoercedStrList
 from tools.reporting.models import ChartSpec
 from tools.reporting.reporting_tools import ReportingTools
 from tools.tabular.duckdb_utils import connect, register_view, run_query
@@ -82,6 +83,7 @@ class TabularTools(AskUserMixin):
         self.run_python_count: int = 0
         self.max_run_python_calls: int = 3
         self.last_run_python_error: Optional[str] = None
+        self.last_run_python_stdout: Optional[str] = None
         self.visualization_service = visualization_service or VisualizationService(output_dir=reports_dir)
         self.table_service = table_service or TableArtifactService(root_dir=self.root_dir or "data/parquet")
         self.file_service = file_service
@@ -169,7 +171,8 @@ class TabularTools(AskUserMixin):
         return re.sub(r"[^0-9a-zA-Z_]", "_", str(name))[:40].strip("_") or "result"
 
     def _resolve_inline_visualizations(self, visualizations: list[dict], saved_this_run: list[dict]) -> list[dict]:
-        """Resolve `artifact_name` (or name hints) in inline visualization specs to saved `file_id`s."""
+        """Resolve `artifact_name` (or name hints) in visualization specs to saved `file_id`s."""
+        candidates = saved_this_run or list(self.saved_artifacts.values())
         resolved: list[dict] = []
         for raw in visualizations:
             if not isinstance(raw, dict):
@@ -185,22 +188,25 @@ class TabularTools(AskUserMixin):
             hint = spec.pop("artifact_name", None) or explicit_id
             matched_id = None
             if hint:
-                safe = self._safe_artifact_prefix(hint)
-                exact_re = re.compile(rf"^{re.escape(safe)}_[0-9a-f]{{8}}$")
-                for entry in reversed(saved_this_run):
-                    fid = entry.get("file_id") or ""
-                    if exact_re.match(fid):
-                        matched_id = fid
-                        break
-                if matched_id is None:
-                    prefix = f"{safe}_"
-                    for entry in reversed(saved_this_run):
+                if hint in self.saved_artifacts:
+                    matched_id = hint
+                else:
+                    safe = self._safe_artifact_prefix(hint)
+                    exact_re = re.compile(rf"^{re.escape(safe)}_[0-9a-f]{{8}}$")
+                    for entry in reversed(candidates):
                         fid = entry.get("file_id") or ""
-                        if fid.startswith(prefix):
+                        if exact_re.match(fid):
                             matched_id = fid
                             break
-            elif len(saved_this_run) == 1:
-                matched_id = saved_this_run[0].get("file_id")
+                    if matched_id is None:
+                        prefix = f"{safe}_"
+                        for entry in reversed(candidates):
+                            fid = entry.get("file_id") or ""
+                            if fid.startswith(prefix):
+                                matched_id = fid
+                                break
+            elif len(candidates) == 1:
+                matched_id = candidates[0].get("file_id")
 
             if matched_id:
                 spec["file_id"] = matched_id
@@ -213,8 +219,8 @@ class TabularTools(AskUserMixin):
     async def run_python(
         self,
         code: str,
-        file_ids: Optional[list] = None,
-        visualizations: Optional[list[dict]] = None,
+        file_ids: Optional[CoercedStrList] = None,
+        visualizations: Optional[CoercedDictList] = None,
         dashboard_title: Optional[str] = None,
     ) -> dict:
         """Execute a complete Python script in the sandbox, and optionally render charts/dashboards inline.
@@ -311,6 +317,9 @@ class TabularTools(AskUserMixin):
                 )
         else:
             self.last_run_python_error = None
+            stdout_text = (result.get("stdout") or "").strip()
+            if stdout_text:
+                self.last_run_python_stdout = stdout_text
             logger.info(
                 "run_python: chat=%s completed in %.1fms (saved=%d artifact(s))",
                 self.chat_id, elapsed_ms, len(result.get("saved") or []),
@@ -370,7 +379,7 @@ class TabularTools(AskUserMixin):
     @trace_tool(name="create_visualizations", component="tool.tabular.create_visualizations")
     async def create_visualizations(
         self,
-        visualizations: list[dict],
+        visualizations: CoercedDictList,
         dashboard_title: Optional[str] = None,
     ) -> dict:
         """Fallback tool to generate charts from already-saved `file_id`s when inline `run_python`
@@ -389,11 +398,16 @@ class TabularTools(AskUserMixin):
                 "status": "error", "charts": [],
                 "errors": [{
                     "error": (
-                        "Chart limit reached for this account - no more charts can be created. "
-                        "Do not attempt to generate a chart; tell the user the limit has been hit."
+                        "Credits exhausted for this account - no more charts can be created. "
+                        "Do not attempt to generate a chart; tell the user credits are exhausted."
                     ),
                 }],
             }
+
+        visualizations = self._resolve_inline_visualizations(
+            visualizations or [],
+            list(self.saved_artifacts.values()),
+        )
 
         charts = []
         errors = []
@@ -524,7 +538,7 @@ class TabularTools(AskUserMixin):
         chart_type: str,
         title: str,
         label_column: Optional[str] = None,
-        value_columns: Optional[list[str]] = None,
+        value_columns: Optional[CoercedStrList] = None,
         time_column: Optional[str] = None,
         series_column: Optional[str] = None,
         value_column: Optional[str] = None,
@@ -559,7 +573,7 @@ class TabularTools(AskUserMixin):
     async def build_live_dashboard(
         self,
         title: str,
-        visualizations: list[dict],
+        visualizations: CoercedDictList,
     ) -> dict:
         """
         Build a persistent, auto-refreshing dashboard bundle from saved tabular file artifacts.

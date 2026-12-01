@@ -3,6 +3,7 @@ import time
 
 from llm_provider import LLMProvider
 from tools.ask_user import AskUserMixin
+from tools.coercion import CoercedStrList
 from vectordb.base import VectorStoreError
 from tools.document.models import (
     ChunkResult,
@@ -118,7 +119,7 @@ class DocumentTools(AskUserMixin):
         return [line.strip("- ").strip() for line in response.strip().splitlines() if line.strip()]
 
     @trace_tool(name="search_documents", component="tool.document.search", step_type="retriever")
-    def search_documents(self, query: str, file_ids: list = None, top_k: int = 5) -> list:
+    def search_documents(self, query: str, file_ids: CoercedStrList = None, top_k: int = 5) -> list:
         """Semantic search across assigned files (or a subset via file_ids) for chunks relevant
         to query. Call this first for most objectives - returns up to top_k ChunkResults."""
         scoped = self._scoped_file_ids(file_ids)
@@ -229,7 +230,7 @@ class DocumentTools(AskUserMixin):
         return [SectionInfo(section_title=t, page_start=b[0], page_end=b[1]) for t, b in sections.items()]
 
     @trace_tool(name="compare_documents", component="tool.document.compare", step_type="tool")
-    def compare_documents(self, file_ids: list, query: str, top_k_per_file: int = 5) -> ComparisonResult:
+    def compare_documents(self, file_ids: CoercedStrList, query: str, top_k_per_file: int = 5) -> ComparisonResult:
         """Run the same query separately against each of the given files and return per-file
         results. Use this when the objective asks you to compare, contrast, or find differences
         across multiple documents."""
@@ -238,7 +239,7 @@ class DocumentTools(AskUserMixin):
             per_file[file_id] = self.search_within_file(file_id, query, top_k=top_k_per_file)
         return ComparisonResult(per_file_findings=per_file)
 
-    def search_for_contradictions(self, claim: str, file_ids: list = None) -> list:
+    def search_for_contradictions(self, claim: str, file_ids: CoercedStrList = None) -> list:
         """Search for chunks that might contradict or be inconsistent with a specific claim.
         Use this to stress-test a finding before reporting it as confident."""
         negated_query = f"evidence that contradicts or is inconsistent with: {claim}"
@@ -254,7 +255,7 @@ class DocumentTools(AskUserMixin):
         chunks = self._vector_call("list_tables", lambda: self.vector_store.get_by_filter(filters))
         return [self._to_table_info(c) for c in chunks]
 
-    def search_tables(self, query: str, file_ids: list = None, top_k: int = 5) -> list:
+    def search_tables(self, query: str, file_ids: CoercedStrList = None, top_k: int = 5) -> list:
         """Semantic search restricted to tables only (their captions and column names), so
         prose chunks don't crowd out table matches. Use this instead of search_documents when
         the objective is about finding a specific table by topic, e.g. "the table showing

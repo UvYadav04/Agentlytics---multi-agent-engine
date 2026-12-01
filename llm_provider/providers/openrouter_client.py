@@ -10,15 +10,17 @@ MODEL_INFO = {
     "structured_output": True,
 }
 
-DEFAULT_OPENROUTER_MODEL = "meta-llama/llama-3.3-70b-instruct"
+DEFAULT_OPENROUTER_MODEL = "openai/gpt-oss-120b"
 
 
 def build_client(model: str = None):
     settings = get_settings()
     configured_model = (settings.get("OPENROUTER_MODEL") or "").strip() or None
     raw_model = (model or "").strip() or configured_model or DEFAULT_OPENROUTER_MODEL
+    if raw_model.lower() == "gpt-oss-120b":
+        target_model = "openai/gpt-oss-120b"
     # OpenRouter requires provider-prefixed model slugs (e.g. meta-llama/..., openai/...)
-    if "/" not in raw_model:
+    elif "/" not in raw_model:
         target_model = configured_model or DEFAULT_OPENROUTER_MODEL
     else:
         target_model = raw_model
