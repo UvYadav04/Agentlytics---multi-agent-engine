@@ -55,22 +55,76 @@ def _resolve_client_model_name(client: object, explicit_model: str | None) -> st
     return getattr(client, "model", None)
 
 
+_PROVIDER_API_KEY_MAP = {
+    "cerebras": "CEREBRAS_API_KEY",
+    "groq": "GROQ_API_KEY",
+    "openrouter": "OPENROUTER_API_KEY",
+    "deepinfra": "DEEPINFRA_API_KEY",
+    "gemini": "GEMINI_API_KEY",
+    "openai": "OPENAI_API_KEY",
+    "anthropic": "ANTHROPIC_API_KEY",
+    "azure": "AZURE_OPENAI_API_KEY",
+}
+
+
+def _has_credentials(settings, provider_name: str) -> bool:
+    key_name = _PROVIDER_API_KEY_MAP.get(provider_name)
+    if not key_name:
+        return True
+    # Preserve test mocks where settings only define provider/model without API keys.
+    has_any_key_configured = any(bool((settings.get(k) or "").strip()) for k in _PROVIDER_API_KEY_MAP.values())
+    if not has_any_key_configured:
+        return True
+    return bool((settings.get(key_name) or "").strip())
+
+
 class LLMProvider:
     def __init__(self, provider_name: str = None, fallback_provider: str = None):
         settings = get_settings()
         raw_provider = provider_name or settings.get("DEFAULT_LLM_PROVIDER", "groq") or "groq"
         self.provider_name = str(raw_provider).strip().lower()
+
+        chain: list[str] = []
+        raw_multi = settings.get("FALLBACK_LLM_PROVIDERS")
+        if raw_multi:
+            for item in str(raw_multi).split(","):
+                p = item.strip().lower()
+                if p and p != self.provider_name and p not in chain and _has_credentials(settings, p):
+                    chain.append(p)
+
         raw_fallback = fallback_provider or settings.get("FALLBACK_LLM_PROVIDER")
         fallback = str(raw_fallback).strip().lower() if raw_fallback else None
         if fallback and fallback == self.provider_name:
             fallback = "deepinfra" if self.provider_name != "deepinfra" else "groq"
-        self.fallback_provider = fallback
+        if fallback and fallback != self.provider_name and fallback not in chain:
+            # Explicit fallback_provider argument takes priority at front of chain if credentials exist
+            if fallback_provider:
+                chain.insert(0, fallback)
+            elif _has_credentials(settings, fallback):
+                chain.append(fallback)
+
+        self.fallback_providers = chain
+        self.fallback_provider = chain[0] if chain else None
+
+    def _build_retrying_fallback(self, settings, fb_provider: str):
+        raw_fb_model = settings.get(f"{fb_provider.upper()}_MODEL")
+        fallback_model = str(raw_fb_model).strip() if raw_fb_model else None
+        fallback_client, fb_pooled = _get_cached_base_client(fb_provider, fallback_model)
+        resolved_fb_model = _resolve_client_model_name(fallback_client, fallback_model)
+        # Skip long waits on fallback too when another fallback follows it.
+        has_next = fb_provider != self.fallback_providers[-1]
+        wrapped_fb = RetryingChatCompletionClient(
+            fallback_client,
+            close_inner=not fb_pooled,
+            retry_on_timeout=not has_next,
+        )
+        return wrapped_fb, fb_provider, resolved_fb_model
 
     def get_client(self, model: str = None):
         settings = get_settings()
         clean_model = model.strip() if isinstance(model, str) else model
 
-        if not self.fallback_provider or self.fallback_provider == self.provider_name:
+        if not self.fallback_providers:
             client, is_pooled = _get_cached_base_client(self.provider_name, clean_model)
             resolved_model = _resolve_client_model_name(client, clean_model)
             return self._wrap_trace(
@@ -79,31 +133,52 @@ class LLMProvider:
                 resolved_model,
             )
 
-        raw_fb_model = settings.get(f"{self.fallback_provider.upper()}_MODEL")
-        fallback_model = str(raw_fb_model).strip() if raw_fb_model else None
+        built_fallbacks: list[tuple[object, str, str | None]] = []
+        for fb_prov in self.fallback_providers:
+            try:
+                built_fallbacks.append(self._build_retrying_fallback(settings, fb_prov))
+            except Exception:
+                continue
+
+        if not built_fallbacks:
+            client, is_pooled = _get_cached_base_client(self.provider_name, clean_model)
+            resolved_model = _resolve_client_model_name(client, clean_model)
+            return self._wrap_trace(
+                RetryingChatCompletionClient(client, close_inner=not is_pooled),
+                self.provider_name,
+                resolved_model,
+            )
+
+        first_fb, first_fb_prov, first_fb_model = built_fallbacks[0]
+        extra_fbs = built_fallbacks[1:]
 
         try:
             primary, primary_pooled = _get_cached_base_client(self.provider_name, clean_model)
         except Exception:
-            fallback_client, fb_pooled = _get_cached_base_client(self.fallback_provider, fallback_model)
-            resolved_fb_model = _resolve_client_model_name(fallback_client, fallback_model)
-            return self._wrap_trace(
-                RetryingChatCompletionClient(fallback_client, close_inner=not fb_pooled),
-                self.fallback_provider,
-                resolved_fb_model,
+            if not extra_fbs:
+                return self._wrap_trace(first_fb, first_fb_prov, first_fb_model)
+            second_fb, second_fb_prov, second_fb_model = extra_fbs[0]
+            wrapped_fb = FallbackChatCompletionClient(
+                first_fb,
+                second_fb,
+                primary_provider=first_fb_prov,
+                primary_model=first_fb_model,
+                fallback_provider=second_fb_prov,
+                fallback_model=second_fb_model,
+                extra_fallbacks=extra_fbs[1:],
             )
+            return self._wrap_trace(wrapped_fb, first_fb_prov, first_fb_model)
 
-        fallback_client, fb_pooled = _get_cached_base_client(self.fallback_provider, fallback_model)
         resolved_primary_model = _resolve_client_model_name(primary, clean_model)
-        resolved_fb_model = _resolve_client_model_name(fallback_client, fallback_model)
         # Skip retrying timeouts on primary so stalled calls fail over to fallback immediately.
         wrapped = FallbackChatCompletionClient(
             RetryingChatCompletionClient(primary, close_inner=not primary_pooled, retry_on_timeout=False),
-            RetryingChatCompletionClient(fallback_client, close_inner=not fb_pooled),
+            first_fb,
             primary_provider=self.provider_name,
             primary_model=resolved_primary_model,
-            fallback_provider=self.fallback_provider,
-            fallback_model=resolved_fb_model,
+            fallback_provider=first_fb_prov,
+            fallback_model=first_fb_model,
+            extra_fallbacks=extra_fbs,
         )
         return self._wrap_trace(wrapped, self.provider_name, resolved_primary_model)
 

@@ -15,7 +15,13 @@ DEFAULT_OPENROUTER_MODEL = "meta-llama/llama-3.3-70b-instruct"
 
 def build_client(model: str = None):
     settings = get_settings()
-    target_model = model or getattr(settings, "DEFAULT_MODEL", None) or DEFAULT_OPENROUTER_MODEL
+    configured_model = (settings.get("OPENROUTER_MODEL") or "").strip() or None
+    raw_model = (model or "").strip() or configured_model or DEFAULT_OPENROUTER_MODEL
+    # OpenRouter requires provider-prefixed model slugs (e.g. meta-llama/..., openai/...)
+    if "/" not in raw_model:
+        target_model = configured_model or DEFAULT_OPENROUTER_MODEL
+    else:
+        target_model = raw_model
 
     headers = {
         "HTTP-Referer": "https://agentlytics.ai",
@@ -26,7 +32,7 @@ def build_client(model: str = None):
 
     return OpenAIChatCompletionClient(
         model=target_model,
-        api_key=settings.get("OPENROUTER_API_KEY"),
+        api_key=(settings.get("OPENROUTER_API_KEY") or "").strip() or None,
         base_url="https://openrouter.ai/api/v1",
         model_info=MODEL_INFO,
         parallel_tool_calls=False,
