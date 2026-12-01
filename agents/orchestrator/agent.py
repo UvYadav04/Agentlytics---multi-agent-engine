@@ -293,16 +293,31 @@ class OrchestratorAgent:
         now = datetime.now(timezone.utc)
         lines = [f"Today: {now.date().isoformat()} ({now.strftime('%A')}), UTC."]
 
-        user_info = self.tools.memory.recall_all()
+        user_info = [
+            str(fact).strip()
+            for fact in (self.tools.memory.recall_all() or [])
+            if str(fact).strip() and str(fact).strip().lower() not in {"none", "none.", "n/a", "na", "null", "-"}
+        ]
         if user_info:
             lines.append("User preferences:")
             lines.extend(f"- {fact}" for fact in user_info[-15:])
 
         entries = self.tools.catalog.browsable()
         if entries:
-            shown = entries[:max_files]
-            lines.append(f"Workspace files ({len(entries)} total):")
+            parent_ids = {e.file_id for e in entries if e.file_type != "table"}
+            tables_by_parent: dict[str, list] = {}
+            top_level: list = []
+            for e in entries:
+                pid = self.tools.catalog.source_parent_id(e) if hasattr(self.tools.catalog, "source_parent_id") else None
+                if pid and pid in parent_ids:
+                    tables_by_parent.setdefault(pid, []).append(e)
+                else:
+                    top_level.append(e)
+
+            shown = top_level[:max_files]
+            lines.append(f"Workspace files ({len(top_level)} total):")
             for e in shown:
+                child_tables = tables_by_parent.get(e.file_id, [])
                 parts = [f"id={e.file_id}", f"type={e.file_type}"]
                 uploaded = self._format_uploaded(getattr(e, "uploaded_at", None))
                 if uploaded:
@@ -310,20 +325,43 @@ class OrchestratorAgent:
                 if e.file_type in ("pdf", "txt"):
                     if e.page_count is not None:
                         parts.append(f"pages={e.page_count}")
+                    if child_tables:
+                        parts.append(f"tables={len(child_tables)}")
+                        total_table_rows = sum(t.row_count for t in child_tables if t.row_count is not None)
+                        if total_table_rows:
+                            parts.append(f"rows={total_table_rows}")
                 else:
-                    if e.row_count is not None:
-                        parts.append(f"rows={e.row_count}")
+                    if child_tables:
+                        parts.append(f"tables={len(child_tables)}")
+                    total_rows = e.row_count
+                    if total_rows is None and child_tables:
+                        total_rows = sum(t.row_count for t in child_tables if t.row_count is not None) or None
+                    if total_rows is not None:
+                        parts.append(f"rows={total_rows}")
+
                 detail = f"- {e.filename} [{', '.join(parts)}]"
+
+                merged_cols: list[str] = []
                 if e.columns and e.file_type not in ("pdf", "txt"):
-                    cols = e.columns[:max_columns]
+                    merged_cols = list(e.columns)
+                elif child_tables:
+                    seen_cols: set[str] = set()
+                    for t in child_tables:
+                        for c in t.columns or ():
+                            if c not in seen_cols:
+                                seen_cols.add(c)
+                                merged_cols.append(c)
+
+                if merged_cols:
+                    cols = merged_cols[:max_columns]
                     col_str = ", ".join(cols)
-                    if len(e.columns) > max_columns:
-                        col_str += f", ... (+{len(e.columns) - max_columns} more)"
+                    if len(merged_cols) > max_columns:
+                        col_str += f", ... (+{len(merged_cols) - max_columns} more)"
                     detail += f" cols: {col_str}"
                 lines.append(detail)
-            if len(entries) > max_files:
+            if len(top_level) > max_files:
                 lines.append(
-                    f"... (+{len(entries) - max_files} more; call list_files/search_files if needed)"
+                    f"... (+{len(top_level) - max_files} more; call list_files/search_files if needed)"
                 )
 
         connections = self.tools.database_connections or []

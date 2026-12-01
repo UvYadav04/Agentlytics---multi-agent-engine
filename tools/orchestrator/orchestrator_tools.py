@@ -258,7 +258,8 @@ class OrchestratorTools(AskUserMixin):
 
             Use for ALL tasks on CSV, parquet, Excel worksheet, and extracted PDF table data
             (overview/summary, filtering, aggregation, joins, calculations, or charts). Pass
-            only valid queryable file_ids (type csv, parquet, or table) in assigned_files.
+            csv/parquet/table file_ids or a parent PDF/workbook file_id that lists `tables=...`
+            (its extracted tables will be expanded automatically).
             Returns compact findings, not raw data or code.
 
             Leave `must_export=False` for analysis, calculations, and chart requests—never export
@@ -270,6 +271,21 @@ class OrchestratorTools(AskUserMixin):
             `run_python(visualizations=...)` / `create_visualizations` and lists it in `charts`."""
         constraints = constraints or {}
         assigned_files = _normalize_assigned_files(assigned_files)
+        expanded_files: list[FileRef] = []
+        seen_ids: set[str] = set()
+        for f in assigned_files:
+            entry = self.catalog.get_by_id(f.file_id) if hasattr(self.catalog, "get_by_id") else None
+            children = (
+                self.catalog.child_tables(f.file_id)
+                if entry is not None and entry.file_type not in ("csv", "parquet", "table") and hasattr(self.catalog, "child_tables")
+                else []
+            )
+            targets = [FileRef(file_id=c.file_id) for c in children] if children else [f]
+            for t in targets:
+                if t.file_id not in seen_ids:
+                    seen_ids.add(t.file_id)
+                    expanded_files.append(t)
+        assigned_files = expanded_files
         self.state.selected_files.extend(f.file_id for f in assigned_files)
         tabular_files = [self._to_tabular_file_ref(f) for f in assigned_files]
         agent = TabularAgent(

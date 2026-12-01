@@ -31,6 +31,7 @@ def _coerce_str_list(value: Any) -> Any:
     return coerced
 
 
-CoercedList = Annotated[list, BeforeValidator(_coerce_list)]
-CoercedStrList = Annotated[list[str], BeforeValidator(_coerce_str_list)]
-CoercedDictList = Annotated[list[dict], BeforeValidator(_coerce_list)]
+# Note: autogen_core._function_utils.type2description requires Annotated __metadata__[0] to be a str.
+CoercedList = Annotated[list, "List of items", BeforeValidator(_coerce_list)]
+CoercedStrList = Annotated[list[str], "List of string IDs or names", BeforeValidator(_coerce_str_list)]
+CoercedDictList = Annotated[list[dict], "List of specification objects", BeforeValidator(_coerce_list)]

@@ -19,6 +19,23 @@ class FileCatalog:
     def browsable(self) -> list:
         return [e for e in self.entries.values() if is_browsable(e)]
 
+    @staticmethod
+    def source_parent_id(entry) -> str | None:
+        if entry.file_type != "table":
+            return None
+        for tag in entry.tags or ():
+            if isinstance(tag, str) and tag.startswith("source:"):
+                return tag[len("source:"):]
+        if "_table_" in entry.file_id:
+            return entry.file_id.split("_table_", 1)[0]
+        return None
+
+    def child_tables(self, parent_id: str) -> list:
+        return [
+            e for e in self.entries.values()
+            if e.file_type == "table" and self.source_parent_id(e) == parent_id
+        ]
+
     def get_by_id(self, file_id: str):
         """Direct lookup of file entry by unique file_id."""
         return self.entries.get(file_id)
