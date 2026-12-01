@@ -15,6 +15,11 @@ from autogen_core.tools import Tool, ToolSchema
 
 from shared.observability import get_langfuse_client, get_meter
 
+try:
+    from monitoring.pricing import calculate_cost as _calculate_cost
+except Exception:
+    _calculate_cost = None
+
 logger = logging.getLogger("llm_provider.langfuse")
 
 calls_logger = logging.getLogger("llm_provider.calls")
@@ -83,11 +88,29 @@ class LangfuseTracedChatCompletionClient(ChatCompletionClient):
         self._provider_name = provider_name
         self._model = model
 
+    def _resolve_active_identity(self) -> tuple[str, str]:
+        prov = getattr(self._inner, "active_provider", None) or self._provider_name
+        mod = getattr(self._inner, "active_model", None) or self._model or prov
+        return str(prov), str(mod)
+
+    @staticmethod
+    def _cost_details(provider: str, model: str, usage) -> dict[str, float] | None:
+        if usage is None or _calculate_cost is None:
+            return None
+        prompt = int(getattr(usage, "prompt_tokens", 0) or 0)
+        completion = int(getattr(usage, "completion_tokens", 0) or 0)
+        c = _calculate_cost(provider, model, prompt, completion)
+        return {
+            "input": c["input_cost_usd"],
+            "output": c["output_cost_usd"],
+            "total": c["cost_usd"],
+        }
+
     async def create(self, messages, *, tools=[], tool_choice="auto", json_output=None,
                       extra_create_args={}, cancellation_token=None) -> CreateResult:
         start = time.monotonic()
         call_id = id(messages)
-        if calls_logger.    isEnabledFor(logging.INFO):
+        if calls_logger.isEnabledFor(logging.INFO):
             calls_logger.info(
                 "llm request [%x] %s/%s - %d message(s), %d tool(s), tool_choice=%s:\n%s",
                 call_id, self._provider_name, self._model or "default", len(messages), len(tools), tool_choice,
@@ -113,20 +136,21 @@ class LangfuseTracedChatCompletionClient(ChatCompletionClient):
             )
             raise
         elapsed = time.monotonic() - start
+        actual_provider, actual_model = self._resolve_active_identity()
         usage = getattr(result, "usage", None)
-        _record_tokens(self._provider_name, self._model, usage)
+        _record_tokens(actual_provider, actual_model, usage)
         _llm_call_duration.record(
-            elapsed * 1000, {"provider": self._provider_name, "model": self._model or "default", "outcome": "ok"},
+            elapsed * 1000, {"provider": actual_provider, "model": actual_model, "outcome": "ok"},
         )
         logger.info(
             "llm call %s/%s took %.3fs (tools=%d, tokens in/out=%s/%s)",
-            self._provider_name, self._model or "default", elapsed, len(tools),
+            actual_provider, actual_model, elapsed, len(tools),
             getattr(usage, "prompt_tokens", None), getattr(usage, "completion_tokens", None),
         )
         if calls_logger.isEnabledFor(logging.INFO):
             calls_logger.info(
                 "llm response [%x] %s/%s (%.3fs, finish_reason=%s, tokens in/out=%s/%s):\n%s",
-                call_id, self._provider_name, self._model or "default", elapsed,
+                call_id, actual_provider, actual_model, elapsed,
                 getattr(result, "finish_reason", None),
                 getattr(usage, "prompt_tokens", None), getattr(usage, "completion_tokens", None),
                 _safe_json(result.content),
@@ -163,12 +187,15 @@ class LangfuseTracedChatCompletionClient(ChatCompletionClient):
             generation.update(level="ERROR", status_message=str(exc))
             raise
         else:
+            actual_provider, actual_model = self._resolve_active_identity()
             usage = getattr(result, "usage", None)
             tool_calls = [
                 c for c in (result.content if isinstance(result.content, list) else [])
                 if hasattr(c, "name") or hasattr(c, "arguments")
             ]
+            cost_details = self._cost_details(actual_provider, actual_model, usage)
             generation.update(
+                model=actual_model,
                 output=result.content,
                 usage_details=(
                     {
@@ -178,7 +205,9 @@ class LangfuseTracedChatCompletionClient(ChatCompletionClient):
                     if usage is not None
                     else None
                 ),
+                cost_details=cost_details,
                 metadata={
+                    "provider": actual_provider,
                     "finish_reason": getattr(result, "finish_reason", None),
                     "cached": getattr(result, "cached", None),
                     "latency_s": round(time.monotonic() - start, 3),
@@ -243,13 +272,15 @@ class LangfuseTracedChatCompletionClient(ChatCompletionClient):
                 self._provider_name, self._model or "default", elapsed, chunk_count,
             )
             calls_logger.info("llm stream response [%x] completed in %.3fs (%d chunks)", call_id, elapsed, chunk_count)
+            actual_provider, actual_model = self._resolve_active_identity()
             usage = getattr(last_chunk, "usage", None)
-            _record_tokens(self._provider_name, self._model, usage)
+            _record_tokens(actual_provider, actual_model, usage)
             _llm_call_duration.record(
-                elapsed * 1000, {"provider": self._provider_name, "model": self._model or "default", "outcome": "ok"},
+                elapsed * 1000, {"provider": actual_provider, "model": actual_model, "outcome": "ok"},
             )
             if generation is not None:
                 generation.update(
+                    model=actual_model,
                     output=getattr(last_chunk, "content", last_chunk),
                     usage_details=(
                         {
@@ -259,7 +290,8 @@ class LangfuseTracedChatCompletionClient(ChatCompletionClient):
                         if usage is not None
                         else None
                     ),
-                    metadata={"finish_reason": getattr(last_chunk, "finish_reason", None), "latency_s": round(elapsed, 3)},
+                    cost_details=self._cost_details(actual_provider, actual_model, usage),
+                    metadata={"provider": actual_provider, "finish_reason": getattr(last_chunk, "finish_reason", None), "latency_s": round(elapsed, 3)},
                 )
         finally:
             if generation is not None:
