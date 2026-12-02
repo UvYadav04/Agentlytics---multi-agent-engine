@@ -46,14 +46,6 @@ def _describe_switch_reason(exc: Exception) -> tuple[str, str]:
     return info.kind, f"provider error ({type(exc).__name__})"
 
 
-def _format_model_label(provider: str | None, model: str | None) -> str:
-    prov = (provider or "unknown").strip()
-    mod = (model or "").strip()
-    if not mod or mod == prov:
-        return prov
-    return f"{prov}/{mod}"
-
-
 async def _emit_switch_event(
     from_provider: str | None,
     from_model: str | None,
@@ -62,11 +54,9 @@ async def _emit_switch_event(
     exc: Exception,
 ) -> None:
     reason_code, human_reason = _describe_switch_reason(exc)
-    from_label = _format_model_label(from_provider, from_model)
-    to_label = _format_model_label(to_provider, to_model)
     await emit_llm_event({
         "type": "status",
-        "message": f"Switching model from {from_label} to {to_label} due to {human_reason}",
+        "message": "Trying with a better model...",
         "data": {
             "event_kind": "model_switch",
             "from_provider": from_provider,

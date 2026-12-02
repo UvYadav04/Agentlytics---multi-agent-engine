@@ -54,7 +54,7 @@ class TabularAgent:
             dashboard_service=dashboard_service,
         )
         model_config = get_model_config()
-        fallback_provider = get_settings().get("FALLBACK_LLM_PROVIDER", "groq")
+        fallback_provider = get_settings().get("FALLBACK_LLM_PROVIDER") or None
         self.model_client = LLMProvider(
             model_config["provider"], fallback_provider=fallback_provider,
         ).get_client(model_config["model"])

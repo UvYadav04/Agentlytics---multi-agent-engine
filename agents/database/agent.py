@@ -116,7 +116,7 @@ class DatabaseAgent:
         target_provider = provider or model_config.get("provider")
         target_model = model or model_config.get("model")
         configured_fallback = get_settings().get("FALLBACK_LLM_PROVIDER")
-        fallback_provider = configured_fallback or ("deepinfra" if target_provider != "deepinfra" else "groq")
+        fallback_provider = configured_fallback or None
         self.model_client = LLMProvider(
             target_provider, fallback_provider=fallback_provider,
         ).get_client(target_model)

@@ -119,7 +119,7 @@ async def analyze_turn(
 ) -> tuple[str, dict[str, str], list[str]]:
     """Summarize one completed turn + any created artifacts + durable preferences."""
     model_config = get_model_config()
-    fallback_provider = get_settings().get("FALLBACK_LLM_PROVIDER", "groq")
+    fallback_provider = get_settings().get("FALLBACK_LLM_PROVIDER") or None
     client = LLMProvider(model_config["provider"], fallback_provider=fallback_provider).get_client(model_config["model"])
 
     capped_response = (response or "").strip()
@@ -180,7 +180,7 @@ async def compress_context(previous_summary: str, recent_turns: list[dict]) -> t
     kept_turns = recent_turns[-1:]
 
     model_config = get_model_config()
-    fallback_provider = get_settings().get("FALLBACK_LLM_PROVIDER", "groq")
+    fallback_provider = get_settings().get("FALLBACK_LLM_PROVIDER") or None
     client = LLMProvider(model_config["provider"], fallback_provider=fallback_provider).get_client(model_config["model"])
 
     prompt = COMPRESSION_PROMPT.format(
