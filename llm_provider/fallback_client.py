@@ -11,7 +11,72 @@ from autogen_core.models import (
 )
 from autogen_core.tools import Tool, ToolSchema
 
+from llm_provider.errors import classify_llm_error
+from llm_provider.events import emit_llm_event
+
 logger = logging.getLogger("llm_provider.fallback")
+
+
+def _describe_switch_reason(exc: Exception) -> tuple[str, str]:
+    msg = str(exc).lower()
+    info = classify_llm_error(exc)
+    if (
+        "requests per minute" in msg
+        or "request_quota_exceeded" in msg
+        or "rpm" in msg
+        or "too many requests sent" in msg
+    ):
+        return "rpm", "RPM limit exceeded"
+    if (
+        "tokens per minute" in msg
+        or "token_quota_exceeded" in msg
+        or "too_many_tokens" in msg
+        or "too many tokens" in msg
+        or "tpm" in msg
+    ):
+        return "tpm", "TPM limit exceeded"
+    if info.kind == "rate_limit":
+        return "rate_limit", "rate limit exceeded"
+    if info.kind == "timeout":
+        return "timeout", "request timed out"
+    if info.kind == "connection":
+        return "connection", "connection error"
+    if info.kind == "auth":
+        return "auth", "authentication error"
+    return info.kind, f"provider error ({type(exc).__name__})"
+
+
+def _format_model_label(provider: str | None, model: str | None) -> str:
+    prov = (provider or "unknown").strip()
+    mod = (model or "").strip()
+    if not mod or mod == prov:
+        return prov
+    return f"{prov}/{mod}"
+
+
+async def _emit_switch_event(
+    from_provider: str | None,
+    from_model: str | None,
+    to_provider: str | None,
+    to_model: str | None,
+    exc: Exception,
+) -> None:
+    reason_code, human_reason = _describe_switch_reason(exc)
+    from_label = _format_model_label(from_provider, from_model)
+    to_label = _format_model_label(to_provider, to_model)
+    await emit_llm_event({
+        "type": "status",
+        "message": f"Switching model from {from_label} to {to_label} due to {human_reason}",
+        "data": {
+            "event_kind": "model_switch",
+            "from_provider": from_provider,
+            "from_model": from_model,
+            "to_provider": to_provider,
+            "to_model": to_model,
+            "reason": reason_code,
+            "reason_detail": human_reason,
+        },
+    })
 
 
 class FallbackChatCompletionClient(ChatCompletionClient):
@@ -63,8 +128,11 @@ class FallbackChatCompletionClient(ChatCompletionClient):
             return result
         except Exception as primary_exc:
             last_exc: Exception = primary_exc
+            prev_prov = self._primary_provider
+            prev_model = self._primary_model
             logger.warning("primary model client (%s) failed (%s), falling back", self._primary_provider or "primary", primary_exc)
             for fb_client, fb_prov, fb_model in self._fallback_chain():
+                await _emit_switch_event(prev_prov, prev_model, fb_prov, fb_model, last_exc)
                 try:
                     result = await fb_client.create(
                         messages, tools=tools, tool_choice=tool_choice, json_output=json_output,
@@ -74,6 +142,8 @@ class FallbackChatCompletionClient(ChatCompletionClient):
                     return result
                 except Exception as fb_exc:
                     last_exc = fb_exc
+                    prev_prov = fb_prov
+                    prev_model = fb_model
                     logger.warning("fallback model client (%s) failed (%s)", fb_prov or "fallback", fb_exc)
             raise last_exc
 
@@ -89,8 +159,11 @@ class FallbackChatCompletionClient(ChatCompletionClient):
             return
         except Exception as primary_exc:
             last_exc: Exception = primary_exc
+            prev_prov = self._primary_provider
+            prev_model = self._primary_model
             logger.warning("primary model client (%s) failed mid-stream (%s), falling back", self._primary_provider or "primary", primary_exc)
             for fb_client, fb_prov, fb_model in self._fallback_chain():
+                await _emit_switch_event(prev_prov, prev_model, fb_prov, fb_model, last_exc)
                 try:
                     self._mark_active(fb_client, fb_prov, fb_model, True)
                     async for chunk in fb_client.create_stream(
@@ -101,6 +174,8 @@ class FallbackChatCompletionClient(ChatCompletionClient):
                     return
                 except Exception as fb_exc:
                     last_exc = fb_exc
+                    prev_prov = fb_prov
+                    prev_model = fb_model
                     logger.warning("fallback model client (%s) failed mid-stream (%s)", fb_prov or "fallback", fb_exc)
             raise last_exc
 

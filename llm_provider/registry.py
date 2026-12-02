@@ -7,6 +7,7 @@ from llm_provider.providers import (
     groq_client,
     openai_client,
     openrouter_client,
+    vertex_client,
 )
 
 PROVIDER_REGISTRY = {
@@ -18,6 +19,7 @@ PROVIDER_REGISTRY = {
     "deepinfra": deepinfra_client.build_client,
     "cerebras": cerebras_client.build_client,
     "openrouter": openrouter_client.build_client,
+    "vertex": vertex_client.build_client,
 }
 
 

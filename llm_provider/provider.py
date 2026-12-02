@@ -67,12 +67,28 @@ _PROVIDER_API_KEY_MAP = {
 }
 
 
+def _has_vertex_credentials(settings) -> bool:
+    return any(
+        bool((settings.get(k) or "").strip())
+        for k in ("GOOGLE_APPLICATION_CREDENTIALS", "VERTEX_CREDENTIALS_PATH", "VERTEX_PROJECT_ID")
+    )
+
+
 def _has_credentials(settings, provider_name: str) -> bool:
+    if provider_name == "vertex":
+        has_any = (
+            any(bool((settings.get(k) or "").strip()) for k in _PROVIDER_API_KEY_MAP.values())
+            or _has_vertex_credentials(settings)
+        )
+        return _has_vertex_credentials(settings) if has_any else True
     key_name = _PROVIDER_API_KEY_MAP.get(provider_name)
     if not key_name:
         return True
     # Preserve test mocks where settings only define provider/model without API keys.
-    has_any_key_configured = any(bool((settings.get(k) or "").strip()) for k in _PROVIDER_API_KEY_MAP.values())
+    has_any_key_configured = (
+        any(bool((settings.get(k) or "").strip()) for k in _PROVIDER_API_KEY_MAP.values())
+        or _has_vertex_credentials(settings)
+    )
     if not has_any_key_configured:
         return True
     return bool((settings.get(key_name) or "").strip())

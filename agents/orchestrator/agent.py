@@ -15,6 +15,7 @@ from agents.orchestrator.config import SYSTEM_MESSAGE, get_model_config, get_sys
 from agents.thread_context import thread_context_brief
 from agents.timing import ToolCallTimer
 from llm_provider import LLMProvider, get_settings
+from llm_provider.events import bind_event_callback
 from shared.observability import get_meter, get_tracer
 from tools.orchestrator.models import (
     FinalResultCollector, InvestigationCancelled, InvestigationState, OrchestratorResult,
@@ -244,7 +245,7 @@ class OrchestratorAgent:
 
         with _tracer.start_as_current_span(
             "orchestrator.planner_loop", attributes={"objective.chars": len(objective)},
-        ) as planner_span:
+        ) as planner_span, bind_event_callback(on_event):
             try:
                 stream = agent.run_stream(task=task)
                 try:

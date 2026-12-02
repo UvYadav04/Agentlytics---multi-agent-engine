@@ -31,7 +31,9 @@ def build_client(model: str = None):
     if service_tier:
         extra_body["service_tier"] = service_tier
 
-    timeout_s = float(settings.get("LLM_TIMEOUT_SECONDS", 20.0) or 20.0)
+    timeout_s = float(
+        settings.get("DEEPINFRA_TIMEOUT_SECONDS", settings.get("LLM_TIMEOUT_SECONDS", 35.0)) or 35.0
+    )
 
     return OpenAIChatCompletionClient(
         model=target_model,

@@ -15,6 +15,7 @@ from agents.logger import get_agent_logger, log_event
 from agents.thread_context import thread_context_brief
 from agents.timing import ToolCallTimer
 from llm_provider import LLMProvider, get_settings
+from llm_provider.events import bind_event_callback
 from tools.database.connection_manager import ConnectionManager
 from tools.database.database_tools import DatabaseTools, match_connection_entry
 from tools.orchestrator.models import DatabaseFindings, InvestigationCancelled
@@ -232,32 +233,33 @@ class DatabaseAgent:
         final_text = ""
         stream = self.agent.run_stream(task=task)
 
-        try:
-            async for event in stream:
-                if not hasattr(event, "messages"):
-                    log_event(self.logger, event)
-                    tool_timer.record(event)
-                    line = self._transcript_line(event)
-                    if line:
-                        transcript.append(line)
-                    if type(event).__name__ == "TextMessage" and event.source == self.agent.name:
-                        final_text = event.content
-                    if on_event is not None:
-                        for translated in self._translate_event(event):
-                            await on_event(translated)
+        with bind_event_callback(on_event):
+            try:
+                async for event in stream:
+                    if not hasattr(event, "messages"):
+                        log_event(self.logger, event)
+                        tool_timer.record(event)
+                        line = self._transcript_line(event)
+                        if line:
+                            transcript.append(line)
+                        if type(event).__name__ == "TextMessage" and event.source == self.agent.name:
+                            final_text = event.content
+                        if on_event is not None:
+                            for translated in self._translate_event(event):
+                                await on_event(translated)
 
-                if cancel_check is not None and await cancel_check():
-                    await stream.aclose()
-                    if on_event is not None:
-                        await on_event({"type": "cancelled", "message": "Investigation cancelled."})
-                    raise InvestigationCancelled()
-        finally:
-            aclose = getattr(stream, "aclose", None)
-            if aclose is not None:
-                try:
-                    await aclose()
-                except Exception:
-                    pass
+                    if cancel_check is not None and await cancel_check():
+                        await stream.aclose()
+                        if on_event is not None:
+                            await on_event({"type": "cancelled", "message": "Investigation cancelled."})
+                        raise InvestigationCancelled()
+            finally:
+                aclose = getattr(stream, "aclose", None)
+                if aclose is not None:
+                    try:
+                        await aclose()
+                    except Exception:
+                        pass
 
         self.logger.info("database agent run took %.3fs", time.perf_counter() - run_start)
 

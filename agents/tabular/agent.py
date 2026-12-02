@@ -14,6 +14,7 @@ from agents.tabular.config import get_model_config, get_system_message
 from agents.thread_context import thread_context_brief
 from agents.timing import ToolCallTimer
 from llm_provider import LLMProvider, get_settings
+from llm_provider.events import bind_event_callback
 from sandbox.path_resolver import InvalidArtifactIdError, get_parquet_path
 from tools.orchestrator.models import InvestigationCancelled, TabularFindings
 from tools.tabular.tabular_tools import TabularTools
@@ -119,42 +120,43 @@ class TabularAgent:
         transcript = []
         final_text = ""
         stream = self.agent.run_stream(task=task)
-        try:
-            async for event in stream:
-                if not hasattr(event, "messages"):
-                    if type(event).__name__ == "ToolCallRequestEvent":
-                        if any(getattr(c, "name", None) == "run_python" for c in getattr(event, "content", [])) and self.tools.run_python_count >= self.tools.max_run_python_calls + 1:
-                            self.logger.warning(
-                                "tabular agent attempted run_python well beyond limit (%d/%d), stopping stream",
-                                self.tools.run_python_count, self.tools.max_run_python_calls,
-                            )
-                            await stream.aclose()
-                            break
+        with bind_event_callback(on_event):
+            try:
+                async for event in stream:
+                    if not hasattr(event, "messages"):
+                        if type(event).__name__ == "ToolCallRequestEvent":
+                            if any(getattr(c, "name", None) == "run_python" for c in getattr(event, "content", [])) and self.tools.run_python_count >= self.tools.max_run_python_calls + 1:
+                                self.logger.warning(
+                                    "tabular agent attempted run_python well beyond limit (%d/%d), stopping stream",
+                                    self.tools.run_python_count, self.tools.max_run_python_calls,
+                                )
+                                await stream.aclose()
+                                break
 
-                    log_event(self.logger, event)
-                    tool_timer.record(event)
-                    self._capture_run_python_call(event)
-                    line = self._transcript_line(event)
-                    if line:
-                        transcript.append(line)
-                    if type(event).__name__ == "TextMessage" and event.source == self.agent.name:
-                        final_text = event.content
-                    if on_event is not None:
-                        for translated in self._translate_event(event):
-                            await on_event(translated)
+                        log_event(self.logger, event)
+                        tool_timer.record(event)
+                        self._capture_run_python_call(event)
+                        line = self._transcript_line(event)
+                        if line:
+                            transcript.append(line)
+                        if type(event).__name__ == "TextMessage" and event.source == self.agent.name:
+                            final_text = event.content
+                        if on_event is not None:
+                            for translated in self._translate_event(event):
+                                await on_event(translated)
 
-                if cancel_check is not None and await cancel_check():
-                    await stream.aclose()
-                    if on_event is not None:
-                        await on_event({"type": "cancelled", "message": "Investigation cancelled."})
-                    raise InvestigationCancelled()
-        finally:
-            aclose = getattr(stream, "aclose", None)
-            if aclose is not None:
-                try:
-                    await aclose()
-                except Exception:
-                    pass
+                    if cancel_check is not None and await cancel_check():
+                        await stream.aclose()
+                        if on_event is not None:
+                            await on_event({"type": "cancelled", "message": "Investigation cancelled."})
+                        raise InvestigationCancelled()
+            finally:
+                aclose = getattr(stream, "aclose", None)
+                if aclose is not None:
+                    try:
+                        await aclose()
+                    except Exception:
+                        pass
 
         self.logger.info("tabular agent run took %.3fs", time.perf_counter() - run_start)
         real_refs = self._real_refs(self._extract_refs(transcript, "file_id"))

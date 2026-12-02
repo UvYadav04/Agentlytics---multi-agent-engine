@@ -6,6 +6,7 @@ import time
 
 from config import get_settings
 from llm_provider import LLMProvider
+from llm_provider.events import bind_event_callback
 from tools.document.token_estimate import estimate_tokens
 from tools.llm_call import ask_llm_async
 from tools.orchestrator.models import DocumentFindings
@@ -217,21 +218,22 @@ class DocumentProcessor:
             async with semaphore:
                 return await self._process_batch(batch, idx, len(batches), objective)
 
-        batch_outputs = await asyncio.gather(
-            *(_bounded(batch, idx) for idx, batch in enumerate(batches, start=1))
-        )
+        with bind_event_callback(on_event):
+            batch_outputs = await asyncio.gather(
+                *(_bounded(batch, idx) for idx, batch in enumerate(batches, start=1))
+            )
 
-        merged = merge_batch_outputs(batch_outputs)
-        reading_failed = bool(batches) and all(not output for output in batch_outputs)
+            merged = merge_batch_outputs(batch_outputs)
+            reading_failed = bool(batches) and all(not output for output in batch_outputs)
 
-        if on_event is not None:
-            await on_event({
-                "type": "tool_error" if reading_failed else "tool_result",
-                "message": "Reading the full document",
-            })
-            await on_event({"type": "tool_call", "message": "Synthesizing the final answer"})
+            if on_event is not None:
+                await on_event({
+                    "type": "tool_error" if reading_failed else "tool_result",
+                    "message": "Reading the full document",
+                })
+                await on_event({"type": "tool_call", "message": "Synthesizing the final answer"})
 
-        final_text, synthesis_ok = await self._synthesize(objective, merged)
+            final_text, synthesis_ok = await self._synthesize(objective, merged)
 
         if on_event is not None:
             await on_event({
