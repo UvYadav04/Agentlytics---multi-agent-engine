@@ -33,6 +33,56 @@ _VIZ_REQUEST_RE = re.compile(
 _DASHBOARD_REQUEST_RE = re.compile(r"\bdashboard\b", re.IGNORECASE)
 
 
+_PROMPT_SAMPLE_CELL_MAX_CHARS = 36
+
+
+def _compact_prompt_sample_rows(rows: list, max_rows: int) -> list[dict]:
+    """Trim sample rows for the LLM prompt so multi-table workbooks stay concise."""
+    out = []
+    for row in (rows or [])[:max_rows]:
+        if not isinstance(row, dict):
+            continue
+        compacted = {}
+        for k, v in row.items():
+            if isinstance(v, str) and len(v) > _PROMPT_SAMPLE_CELL_MAX_CHARS:
+                compacted[k] = v[: _PROMPT_SAMPLE_CELL_MAX_CHARS - 3].rstrip() + "..."
+            else:
+                compacted[k] = v
+        out.append(compacted)
+    return out
+
+
+def _format_assigned_files_brief(allowed_files: list[dict]) -> list[dict]:
+    """Deduplicate identical schemas/sample rows and redundant table_name for prompt compactness."""
+    seen_schemas: dict[tuple, str] = {}
+    multi_file = len(allowed_files) > 2
+    brief: list[dict] = []
+    for entry in allowed_files:
+        fid = entry.get("file_id", "")
+        tname = entry.get("table_name")
+        cols = entry.get("columns") or {}
+        schema_key = tuple(cols.items()) if isinstance(cols, dict) else ()
+
+        item: dict = {"file_id": fid}
+        if tname and tname != fid:
+            item["table_name"] = tname
+        if entry.get("filename") is not None:
+            item["filename"] = entry["filename"]
+        if entry.get("row_count") is not None:
+            item["row_count"] = entry["row_count"]
+
+        if schema_key and schema_key in seen_schemas:
+            item["same_columns_as"] = seen_schemas[schema_key]
+        else:
+            if schema_key:
+                seen_schemas[schema_key] = fid
+            item["columns"] = cols
+            max_samples = 1 if multi_file else 2
+            item["sample_rows"] = _compact_prompt_sample_rows(entry.get("sample_rows") or [], max_samples)
+        brief.append(item)
+    return brief
+
+
 class TabularAgent:
     def __init__(
         self, assigned_files: list, storage=None, workspace_id: str = "default",
@@ -113,7 +163,7 @@ class TabularAgent:
         self.agent = self._build_agent(objective=objective)
 
         constraints = constraints or {}
-        allowed_files = self.tools.list_allowed_files()
+        allowed_files = _format_assigned_files_brief(self.tools.list_allowed_files())
         today_utc = datetime.now(timezone.utc).date().isoformat()
         task_parts = [
             f"Today: {today_utc} (UTC)",

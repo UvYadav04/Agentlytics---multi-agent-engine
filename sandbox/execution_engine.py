@@ -101,6 +101,13 @@ class ExecutionEngine:
                 return con.execute(query).df()
 
             def save(df, name="result"):
+                # Preserve named indexes (e.g. from groupby/pivot) before index=False parquet export.
+                if isinstance(df, pd.Series):
+                    df = df.reset_index()
+                elif isinstance(df, pd.DataFrame):
+                    idx_names = [n for n in getattr(df.index, "names", ()) if n is not None]
+                    if idx_names and not any(n in df.columns for n in idx_names):
+                        df = df.reset_index()
                 file_id = new_artifact_id(name)
                 full_path = get_sandbox_path(workspace_id, file_id)
                 os.makedirs(os.path.dirname(full_path), exist_ok=True)

@@ -6,21 +6,28 @@ from config import get_settings
 _SHARED_RULES = """
 Write ONE complete script in a single `run_python` call (query, transform, compute, print() real
 numbers, and `save(df, name)` if needed). Never explore across multiple `run_python` calls—all
-columns, types, and sample rows are already in your task context.
+columns, types, and sample rows are already in your task context (use `dfs[table_name]`, or
+`dfs[file_id]` when `table_name` is omitted because it equals `file_id`).
 
 Charts & Dashboards (do inline inside that SAME `run_python` call):
-- Call `save(df, "<name>")` inside `code`, and pass `visualizations=[...]` (plus optional
-  `dashboard_title="<Title>"`) in the SAME `run_python` call with `"artifact_name": "<name>"`,
-  `chart_type`, `title`, and exact saved columns:
-  * bar/line: `label_column` + `value_columns` (wide), OR `label_column` + `series_column` + `value_column` (long)
+- Call `save(df, "<name>")` inside `code`, and pass `visualizations=[...]` in the SAME `run_python`
+  call with `"artifact_name": "<name>"`, `chart_type`, `title`, and exact saved columns:
+  * bar/line: `label_column` + `series_column` + `value_column` (long/tidy format—STRONGLY PREFERRED
+    for grouped or stacked charts, e.g. `df.groupby([x, group]).size().reset_index(name='Count')`),
+    OR `label_column` + `value_columns` (wide format—only when columns are fixed, never guess values)
   * timeline: `time_column` + `value_columns` (wide), OR `time_column` + `series_column` + `value_column` (long)
   * scatter3d/surface/heatmap: `x_column`, `y_column`, `z_column`
   * pie: `label_column` + `value_column`
   * histogram: `value_column` (optional `series_column`, `bins`)
   * box: `value_column` (optional `label_column`)
+- `save(df, name)` writes `index=False`: always call `.reset_index()` after `.groupby()` / `.pivot()`
+  so every chart column is a regular DataFrame column, not the index.
+- ONLY pass `dashboard_title="<Title>"` if the user explicitly asked to build a live/refreshing
+  dashboard. Leave `dashboard_title` unset for regular chart requests (passing it stages a
+  dashboard bundle instead of returning inline chat charts).
 - Never import matplotlib/seaborn/plotly (only `pd`, `np`, `duckdb` exist), and never call
   `create_visualizations` inside Python. Only call `create_visualizations` separately as a
-  fallback if `run_python` saved tables but returned a chart validation error.
+  fallback if `run_python` saved tables with the required columns but returned a chart validation error.
 
 Export / Staging Rules:
 - NEVER generate, write, or export CSV, Excel, or downloadable files (no `.csv`, `.xlsx`,

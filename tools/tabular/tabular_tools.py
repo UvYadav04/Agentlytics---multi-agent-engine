@@ -231,7 +231,8 @@ class TabularTools(AskUserMixin):
         - file_ids: Exact `file_id`s to mount in `dfs`.
         - visualizations (optional): List of chart specs (`artifact_name` matching `save(df, name)`,
           `chart_type`, `title`, and column fields per system prompt) generated automatically after `code`.
-        - dashboard_title (optional): Bundles all valid `visualizations` into a live dashboard."""
+        - dashboard_title (optional): ONLY set if the user explicitly asked for a live dashboard
+          (leave unset for regular chart requests—setting it creates a dashboard instead of inline charts)."""
         if self._sandbox is None:
             raise RuntimeError("no storage configured for this agent, cannot run the sandbox")
 
@@ -353,8 +354,10 @@ class TabularTools(AskUserMixin):
                     result["guidance"] = (
                         f"Script executed and saved artifact(s) {saved_cols}, but visualization creation "
                         f"returned status={viz_result.get('status')!r} with errors={viz_result.get('errors')}. "
-                        "Do NOT re-run run_python. Call create_visualizations once with the exact saved file_id "
-                        "and exact column names above to fix the remaining chart(s), or answer if chart limit was reached."
+                        "Do NOT re-run run_python if the saved columns above already have what you need—call "
+                        "create_visualizations once with the exact saved file_id and exact column names above "
+                        "(only re-run run_python if a required column is missing from the saved artifact), "
+                        "or answer if chart limit was reached."
                     )
             elif self.saved_artifacts:
                 result["guidance"] = (
