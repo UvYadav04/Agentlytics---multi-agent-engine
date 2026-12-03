@@ -10,6 +10,7 @@ CORE_TOOLS = [
     "list_file_formats",
     # "generate_hypotheses",
     "invoke_tabular_agent",
+    "invoke_json_agent",
     "invoke_database_agent",
     "invoke_document_agent",
     "invoke_document_processor",
@@ -17,8 +18,6 @@ CORE_TOOLS = [
     "generate_report",
     "ask_user",
 ]
-
-CAPABILITY_TOOLS: dict[str, dict] = {}
 
 _CSV_REQUEST_RE = re.compile(
     r"\b(?:csv|export|download(?:able)?|spreadsheet|excel|xlsx)\b",
@@ -38,8 +37,12 @@ def select_orchestrator_tools(
 ) -> list[str]:
     """Select only the Orchestrator tools relevant to the workspace and objective."""
     entries = catalog.browsable() if catalog is not None else []
+    has_json = any(getattr(e, "file_type", None) == "json" for e in entries)
     has_tabular = any(
-        is_tabular_output_ref(getattr(e, "output_ref", ""))
+        (
+            is_tabular_output_ref(getattr(e, "output_ref", ""))
+            and getattr(e, "file_type", None) != "json"
+        )
         or getattr(e, "file_type", None) in ("csv", "parquet", "table")
         for e in entries
     )
@@ -52,12 +55,14 @@ def select_orchestrator_tools(
 
     if has_tabular:
         selected.append("invoke_tabular_agent")
+    if has_json:
+        selected.append("invoke_json_agent")
     if has_databases:
         selected.append("invoke_database_agent")
     if has_documents:
         selected.extend(["invoke_document_agent", "invoke_document_processor"])
 
-    if has_tabular and _CSV_REQUEST_RE.search(objective or ""):
+    if (has_tabular or has_json) and _CSV_REQUEST_RE.search(objective or ""):
         selected.append("generate_csv")
     if (entries or has_databases) and _REPORT_REQUEST_RE.search(objective or ""):
         selected.append("generate_report")
@@ -68,11 +73,3 @@ def select_orchestrator_tools(
 
 def all_tool_names() -> list[str]:
     return list(CORE_TOOLS)
-
-
-def tools_for_capabilities(capability_names) -> list[str]:
-    return []
-
-
-def capability_catalog_text() -> str:
-    return ""

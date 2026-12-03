@@ -10,7 +10,7 @@ from autogen_core.model_context import UnboundedChatCompletionContext
 from agents.events import make_tool_event_translator
 from agents.final_answer import split_follow_up_questions
 from agents.logger import get_agent_logger, log_event
-from agents.orchestrator import capabilities
+from agents.orchestrator.capabilities import CORE_TOOLS, select_orchestrator_tools
 from agents.orchestrator.config import SYSTEM_MESSAGE, get_model_config, get_system_message
 from agents.thread_context import thread_context_brief
 from agents.timing import ToolCallTimer
@@ -164,8 +164,24 @@ class OrchestratorAgent:
 
         self._wrapped_tools = {
             name: _wrap_traced_tool(getattr(self.tools, name))
-            for name in capabilities.all_tool_names()
+            for name in CORE_TOOLS
         }
+        self._translate_event = make_tool_event_translator(
+            self._FRIENDLY_TOOL_NAMES,
+            include_result_status=True,
+            context_provider=self._event_context,
+        )
+
+    def _event_context(self) -> dict:
+        catalog = getattr(self.tools, "catalog", None)
+        entries = getattr(catalog, "entries", None) or []
+        files = {e.file_id: e.filename for e in entries if getattr(e, "file_id", None) and getattr(e, "filename", None)}
+        conns = {
+            c["connection_id"]: c.get("name") or c.get("database") or c["connection_id"]
+            for c in (getattr(self.tools, "database_connections", None) or [])
+            if isinstance(c, dict) and c.get("connection_id")
+        }
+        return {"files": files, "connections": conns}
 
     @staticmethod
     def _format_uploaded(uploaded_at) -> str:
@@ -204,7 +220,7 @@ class OrchestratorAgent:
         self.tools.thread_context = thread_context
         self.tools.on_agent_complete = on_agent_complete
 
-        tool_names = capabilities.select_orchestrator_tools(
+        tool_names = select_orchestrator_tools(
             self.tools.catalog,
             database_connections=database_connections,
             objective=objective,
@@ -387,10 +403,11 @@ class OrchestratorAgent:
         "list_tables": "Listing tables",
         "list_file_formats": "Checking file types",
         # "generate_hypotheses": "Generating hypotheses",
-        "invoke_tabular_agent": "Assigning an agent",
+        "invoke_tabular_agent": "Analyzing tabular data",
+        "invoke_json_agent": "Analyzing JSON data",
         "invoke_database_agent": "Querying database",
-        "invoke_document_agent": "Assigning an agent",
-        "invoke_document_processor": "Assigning an agent",
+        "invoke_document_agent": "Searching documents",
+        "invoke_document_processor": "Reading full document",
         "generate_csv": "Exporting a CSV",
         "generate_report": "Writing a report",
         "generate_dashboard": "Building a real-time dashboard",

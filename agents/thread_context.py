@@ -33,6 +33,25 @@ def format_database_executed(query_results: list[dict] | None) -> str:
     return f"{q_str} -> failed"
 
 
+def format_json_executed(query_results: list[dict] | None) -> str:
+    """Format executed JSON DuckDB queries into a compact summary string."""
+    if not query_results:
+        return ""
+    successful = [q for q in query_results if isinstance(q, dict) and q.get("success")]
+    chosen = successful[-1] if successful else (query_results[-1] if isinstance(query_results[-1], dict) else None)
+    if not chosen:
+        return ""
+    q_str = " ".join(str(chosen.get("sql") or "").split())
+    if len(q_str) > _MAX_EXECUTED_QUERY_CHARS:
+        q_str = q_str[:_MAX_EXECUTED_QUERY_CHARS - 3].rstrip() + "..."
+    if chosen.get("success"):
+        row_count = chosen.get("row_count", 0)
+        cols = chosen.get("columns") or []
+        col_part = f" (cols: {', '.join(str(c) for c in cols[:8])})" if cols else ""
+        return f"{q_str} -> {row_count} rows{col_part}"
+    return f"{q_str} -> failed"
+
+
 def database_findings_artifacts(findings) -> list[dict]:
     items: list[dict] = []
     seen: set[str] = set()

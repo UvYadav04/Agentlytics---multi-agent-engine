@@ -26,6 +26,24 @@ def get_parquet_path(root_dir: str, workspace_id: str, artifact_id: str) -> str:
     return os.path.join(os.path.abspath(root_dir), workspace_id, f"{artifact_id}.parquet")
 
 
+def get_json_path(root_dir: str, workspace_id: str, artifact_id: str) -> str:
+    validate_segment(workspace_id, "workspace_id")
+    validate_segment(artifact_id, "artifact_id")
+    return os.path.join(os.path.abspath(root_dir), workspace_id, f"{artifact_id}.json")
+
+
+def get_json_manifest_path(root_dir: str, workspace_id: str, artifact_id: str) -> str:
+    validate_segment(workspace_id, "workspace_id")
+    validate_segment(artifact_id, "artifact_id")
+    return os.path.join(os.path.abspath(root_dir), workspace_id, f"{artifact_id}.jsonflux.json")
+
+
+def get_json_table_path(root_dir: str, workspace_id: str, artifact_id: str, table_index: int) -> str:
+    validate_segment(workspace_id, "workspace_id")
+    validate_segment(artifact_id, "artifact_id")
+    return os.path.join(os.path.abspath(root_dir), workspace_id, f"{artifact_id}_jtable_{int(table_index)}.parquet")
+
+
 def get_sandbox_path(workspace_id: str, artifact_id: str, sandbox_root: str = SANDBOX_ROOT) -> str:
     validate_segment(workspace_id, "workspace_id")
     validate_segment(artifact_id, "artifact_id")

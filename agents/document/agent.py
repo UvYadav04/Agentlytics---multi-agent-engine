@@ -57,6 +57,23 @@ class DocumentAgent:
 
         self.tools = DocumentTools(assigned_files, vector_store, reranker=reranker, llm_provider=provider, file_service=file_service)
         self.agent = self._build_agent()
+        self._translate_event = make_tool_event_translator(
+            self._FRIENDLY_TOOL_NAMES,
+            context_provider=self._event_context,
+        )
+
+    def _event_context(self) -> dict:
+        files: dict[str, str] = {}
+        file_service = getattr(self.tools, "file_service", None)
+        if file_service is not None:
+            for fid in getattr(self.tools, "assigned_file_ids", None) or []:
+                try:
+                    entry = file_service.get_by_id(fid)
+                except Exception:
+                    entry = None
+                if entry is not None and getattr(entry, "filename", None):
+                    files[fid] = entry.filename
+        return {"files": files}
 
     @staticmethod
     def _has_tables_in_brief(metadata_brief: str | None) -> bool:

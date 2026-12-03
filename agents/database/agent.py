@@ -122,6 +122,18 @@ class DatabaseAgent:
         ).get_client(target_model)
 
         self.agent = self._build_agent()
+        self._translate_event = make_tool_event_translator(
+            self._FRIENDLY_TOOL_NAMES,
+            context_provider=self._event_context,
+        )
+
+    def _event_context(self) -> dict:
+        conns = {
+            c["connection_id"]: c.get("name") or c.get("database") or c["connection_id"]
+            for c in (getattr(self.tools, "available_connections", None) or [])
+            if isinstance(c, dict) and c.get("connection_id")
+        }
+        return {"connections": conns}
 
     def _select_tools(self, connection_id: Optional[str] = None, objective: str = "") -> list:
         selected = []

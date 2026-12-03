@@ -64,10 +64,14 @@ def is_tabular_output_ref(output_ref: str) -> bool:
     return bool(output_ref) and not output_ref.startswith("workspace_")
 
 
+def is_json_entry(entry) -> bool:
+    return getattr(entry, "file_type", None) == "json"
+
+
 def is_browsable(entry) -> bool:
     if entry.file_type == "table":
         return True
-    if entry.file_type in ("pdf", "txt"):
+    if entry.file_type in ("pdf", "txt", "json"):
         return True
     return is_tabular_output_ref(entry.output_ref)
 

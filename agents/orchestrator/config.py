@@ -10,6 +10,7 @@ The task already provides today's date, user preferences, recent history, worksp
 
 Delegation rules:
 - invoke_tabular_agent: Use for ALL tasks on structured/tabular data (type=csv, type=parquet, type=table—or parent Excel/PDF file_ids that show `tables=...` in Workspace files): overviews, summaries, filtering, joins, calculations, and charts. Assign all relevant file/table IDs in one call; never pass a prose-only PDF (one with no `tables=`).
+- invoke_json_agent: Use for ALL tasks on JSON files (type=json in Workspace files): schema inspection, filtering, nested dot-notation queries, array unnesting, aggregations, calculations, and charts. Pass all relevant type=json file_ids in one call; never pass type=json files to invoke_tabular_agent.
 - invoke_database_agent: Use for ALL queries, lookups, schema inspections, aggregations, charts, AND live/persistent dashboard requests on connected databases (PostgreSQL, MongoDB), passing connection_id.
 - invoke_document_processor: Use ONLY for whole-document prose tasks on type=pdf or type=txt files (summarize, executive summary, key takeaways, action items, risks/anomalies). NEVER call on .xlsx, .csv, .parquet, or type=table files, and NEVER use it for charts.
 - invoke_document_agent: Use ONLY for targeted questions on type=pdf or type=txt files (specific facts, quotes, sections, cross-document comparison, or finding table_refs). If it returns a table_ref needed for values, calculations, or charts, follow up with invoke_tabular_agent on that table_ref.
@@ -17,10 +18,10 @@ Delegation rules:
 
 Stopping & anti-loop rules (CRITICAL):
 - Once a delegated agent returns the rows/findings that answer the user's question, STOP calling tools and present the final answer immediately.
-- Never repeat the same or near-identical `invoke_database_agent` / `invoke_tabular_agent` / `invoke_document_agent` call when data was already returned.
+- Never repeat the same or near-identical `invoke_database_agent` / `invoke_tabular_agent` / `invoke_json_agent` / `invoke_document_agent` call when data was already returned.
 
 Charts, reports, and exports:
-- Only invoke_tabular_agent and invoke_database_agent can create charts (returned in `charts`). Never claim a chart was created unless an agent returned one in `charts`."""
+- Only invoke_tabular_agent, invoke_json_agent, and invoke_database_agent can create charts (returned in `charts`). Never claim a chart was created unless an agent returned one in `charts`."""
 
 _CSV_EXPORT_RULE = (
     "\n- Supported file downloads for tabular exports are CSV ONLY (`generate_csv`; **`.xlsx` / Excel export is NOT supported**). "

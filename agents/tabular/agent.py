@@ -62,6 +62,19 @@ class TabularAgent:
         self.agent = self._build_agent()
         self.last_transform_script: str | None = None
         self.last_transform_file_ids: list = []
+        self._translate_event = make_tool_event_translator(
+            self._FRIENDLY_TOOL_NAMES,
+            context_provider=self._event_context,
+        )
+
+    def _event_context(self) -> dict:
+        assigned = getattr(self.tools, "assigned_files", None) or {}
+        files = {
+            fid: ref.filename
+            for fid, ref in assigned.items()
+            if getattr(ref, "filename", None)
+        }
+        return {"files": files}
 
     def _select_tools(self, objective: str = "") -> list:
         selected = [self.tools.run_python]
@@ -240,7 +253,7 @@ class TabularAgent:
 
     _FRIENDLY_TOOL_NAMES = {
         "list_allowed_files": "Listing files",
-        "run_python": "Executing a Python script",
+        "run_python": "Analyzing data",
         "propose_visualization": "Configuring visualization",
         "create_visualizations": "Generating visualizations",
         "build_live_dashboard": "Building a live dashboard",

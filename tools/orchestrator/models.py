@@ -55,6 +55,17 @@ class DatabaseFindings:
 
 
 @dataclass
+class JsonFindings:
+    summary: str
+    files_used: list = field(default_factory=list)
+    query_results: list = field(default_factory=list)
+    artifact_refs: list = field(default_factory=list)
+    artifact_metadata: dict = field(default_factory=dict)
+    charts: list = field(default_factory=list)
+    follow_up_questions: list = field(default_factory=list)
+
+
+@dataclass
 class InvestigationEvent:
     event_type: str
     objective: str
@@ -109,6 +120,26 @@ class FinalResultCollector:
         self.add_files_used(assigned_file_ids)
         for ref in findings.artifact_refs:
             self.add_artifact(ref, kind="document_artifact", source_tool=source_tool)
+
+    def add_json_findings(self, findings, source_tool: str, assigned_file_ids: list) -> None:
+        self.add_files_used(assigned_file_ids)
+        chart_locations = set()
+        for chart in getattr(findings, "charts", []) or []:
+            loc = chart.get("location")
+            if loc:
+                chart_locations.add(loc)
+                self.add_chart(
+                    loc,
+                    chart_id=chart.get("chart_id") or chart.get("title", ""),
+                    chart_type=chart.get("chart_type", "bar"),
+                    title=chart.get("title", ""),
+                    artifact_file_id=chart.get("artifact_file_id"),
+                    source_tool=source_tool,
+                )
+        for ref in getattr(findings, "artifact_refs", []) or []:
+            if ref in chart_locations:
+                continue
+            self.add_artifact(ref, kind="table", source_tool=source_tool)
 
     def add_database_findings(self, findings, source_tool: str, connection_id: str) -> None:
         for chart in getattr(findings, "charts", []) or []:

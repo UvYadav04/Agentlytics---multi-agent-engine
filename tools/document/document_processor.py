@@ -173,9 +173,17 @@ class DocumentProcessor:
     @trace_agent(name="document_processor_run", component="agent.document_processor")
     async def run(self, objective: str, constraints: dict = None, on_event=None) -> DocumentFindings:
         run_start = time.perf_counter()
+        resolved_names = [
+            name for fid in self.assigned_file_ids
+            if (name := self.filenames.get(fid)) and name != fid
+        ]
+        doc_label = ", ".join(resolved_names[:2]) if resolved_names else "the full document"
+        if len(resolved_names) > 2:
+            doc_label += f" and {len(resolved_names) - 2} more"
+        read_msg = f"Reading {doc_label}"
 
         if on_event is not None:
-            await on_event({"type": "tool_call", "message": "Reading the full document"})
+            await on_event({"type": "tool_call", "message": read_msg})
 
         try:
             chunks = await asyncio.to_thread(_ordered_chunks, self.vector_store, self.assigned_file_ids)
@@ -185,7 +193,7 @@ class DocumentProcessor:
                 self.assigned_file_ids, exc,
             )
             if on_event is not None:
-                await on_event({"type": "tool_error", "message": "Reading the full document"})
+                await on_event({"type": "tool_error", "message": read_msg})
             return DocumentFindings(
                 summary=(
                     "Document storage is temporarily unavailable, so the document could not be read "
@@ -198,7 +206,7 @@ class DocumentProcessor:
                 "document_processor: no chunks found for file_ids=%s", self.assigned_file_ids,
             )
             if on_event is not None:
-                await on_event({"type": "tool_error", "message": "Reading the full document"})
+                await on_event({"type": "tool_error", "message": read_msg})
             return DocumentFindings(
                 summary="No content was found for the assigned file(s), so no analysis could be produced.",
                 artifact_refs=[], source_refs=[],
@@ -229,16 +237,16 @@ class DocumentProcessor:
             if on_event is not None:
                 await on_event({
                     "type": "tool_error" if reading_failed else "tool_result",
-                    "message": "Reading the full document",
+                    "message": read_msg,
                 })
-                await on_event({"type": "tool_call", "message": "Synthesizing the final answer"})
+                await on_event({"type": "tool_call", "message": "Synthesizing findings"})
 
             final_text, synthesis_ok = await self._synthesize(objective, merged)
 
         if on_event is not None:
             await on_event({
                 "type": "tool_result" if synthesis_ok else "tool_error",
-                "message": "Synthesizing the final answer",
+                "message": "Synthesizing findings",
             })
 
         source_refs = list(dict.fromkeys(c.chunk_id for c in chunks))

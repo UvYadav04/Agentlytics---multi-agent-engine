@@ -1,14 +1,20 @@
 from datetime import datetime, timezone
-from typing import Optional, Union
+from typing import Optional
 
 from rapidfuzz import fuzz
 
 from agents.database import DatabaseAgent
 from agents.document import DocumentAgent
+from agents.json import JsonAgent
 from agents.tabular import TabularAgent
-from agents.thread_context import database_findings_artifacts, format_database_executed
+from agents.thread_context import (
+    database_findings_artifacts,
+    format_database_executed,
+    format_json_executed,
+)
 from shared.services import DashboardService, FileSystemService, TableArtifactService, VisualizationService
 from tools.ask_user import AskUserMixin
+from tools.coercion import CoercedStrList
 from tools.database.connection_manager import ConnectionManager
 from tools.database.database_tools import match_connection_entry
 from sandbox.path_resolver import InvalidArtifactIdError, get_parquet_path, validate_segment
@@ -16,6 +22,7 @@ from sandbox.path_resolver import InvalidArtifactIdError, get_parquet_path, vali
 # from tools.hypothesis.models import HypothesisResult
 from tools.document.document_processor import DocumentProcessor
 from tools.document.metadata import build_document_metadata_brief
+from tools.json.models import FileRef as JsonFileRef
 from tools.orchestrator.file_catalog import is_tabular_output_ref
 from tools.orchestrator.memory import LongTermMemory
 from tools.orchestrator.models import DatabaseFindings, FileRef, FinalResultCollector, InvestigationEvent
@@ -250,7 +257,7 @@ class OrchestratorTools(AskUserMixin):
     async def invoke_tabular_agent(
         self,
         objective: str,
-        assigned_files: list[Union[FileRef, str]],
+        assigned_files: CoercedStrList,
         constraints: Optional[dict] = None,
         must_export: bool = False,
     ):
@@ -337,6 +344,64 @@ class OrchestratorTools(AskUserMixin):
         self._record_event("tabular", objective, result)
         return result
 
+    async def invoke_json_agent(
+        self,
+        objective: str,
+        assigned_files: CoercedStrList,
+        constraints: Optional[dict] = None,
+        must_export: bool = False,
+    ):
+        """Delegate JSON data analysis to the JSON Agent (powered by jsonflux + gpt-oss-120b).
+
+        Use for ALL tasks on type=json files: schema inspection, filtering, nested dot-notation
+        queries, array unnesting, aggregations, calculations, and charts. Pass all relevant
+        type=json file_ids in one call.
+
+        Set `must_export=True` ONLY when the user explicitly asked to download/export a CSV."""
+        constraints = constraints or {}
+        assigned_files = _normalize_assigned_files(assigned_files)
+        self.state.selected_files.extend(f.file_id for f in assigned_files)
+        json_files = [self._to_json_file_ref(f) for f in assigned_files]
+        agent = JsonAgent(
+            json_files,
+            storage=self.storage,
+            workspace_id=self.workspace_id,
+            chat_id=self.chat_id,
+            reports_dir=self.reports_dir,
+            visualization_service=self.visualization_service,
+            table_service=self.table_service,
+            file_service=self.file_service,
+        )
+
+        effective_objective = objective
+        if must_export:
+            effective_objective += (
+                "\n\nThis result MUST be staged as an internal Parquet table for CSV export: pass "
+                "save_as='<short_name>' to query_json so its real artifact_file_id is returned."
+            )
+
+        result = await agent.run(
+            effective_objective,
+            constraints,
+            on_event=self.on_event,
+            thread_context=self.thread_context,
+            cancel_check=self.cancel_check,
+            ask_user=self.ask_user_callback,
+        )
+
+        files_used = [f.file_id for f in assigned_files]
+        self._record_agent_turn(
+            "json",
+            objective,
+            result.summary,
+            files_used,
+            self._tabular_artifacts_meta(result),
+            executed=format_json_executed(getattr(result, "query_results", None)),
+        )
+        self.result_collector.add_json_findings(result, "invoke_json_agent", files_used)
+        self._record_event("json", objective, result)
+        return result
+
     def _get_connection_manager(self) -> ConnectionManager:
         if self._connection_manager is None:
             self._connection_manager = ConnectionManager(self.database_access)
@@ -401,7 +466,7 @@ class OrchestratorTools(AskUserMixin):
         self._record_event("database", objective, result)
         return result
 
-    async def invoke_document_agent(self, objective: str, assigned_files: list[Union[FileRef, str]], constraints: Optional[dict] = None):
+    async def invoke_document_agent(self, objective: str, assigned_files: CoercedStrList, constraints: Optional[dict] = None):
         """Delegate a TARGETED document question to the Document Agent, scoped only to the
         given assigned_files. It runs its own RAG tool-calling loop (search, verify, table
         discovery) in an isolated context and returns one compact DocumentFindings - you never
@@ -439,7 +504,7 @@ class OrchestratorTools(AskUserMixin):
     async def invoke_document_processor(
         self,
         objective: str,
-        assigned_files: list[Union[FileRef, str]],
+        assigned_files: CoercedStrList,
         constraints: Optional[dict] = None,
     ):
         """Deterministic whole-document analysis for PDF and text files ONLY.
@@ -462,29 +527,8 @@ class OrchestratorTools(AskUserMixin):
         return result
 
     # def generate_hypotheses(self, objective: str, context: dict, max_hypotheses: int = 5) -> HypothesisResult:
-    #     """Generate and prioritize hypotheses for complex investigations.
-    #
-    #         Use for open-ended or "why" questions before delegating to other agents.
-    #         Provide available_files (file_id, filename, file_type) and optional
-    #         known_findings for follow-up investigations. Skip this for direct
-    #         questions; delegate straight to the appropriate agent."""
-    #     result = self.hypothesis_tools.generate_hypotheses(objective, context, max_hypotheses)
-    #     self._record_event("hypothesis", objective, result)
-    #     self.state.open_questions = [h.statement for h in result.hypotheses]
+    #     ...
     #     return result
-
-    def request_capabilities(self) -> str:
-        """Unlock capability-gated tools (e.g. generate_csv, generate_report) for your VERY NEXT
-        call. Call this the moment you realize you need one - even if that's only after seeing
-        an agent's findings partway through the investigation, you do NOT need to have predicted
-        this in advance. This tool does nothing by itself (no analysis, no file produced): set
-        the `next_capabilities` parameter below (every tool call accepts it) to the capability
-        name(s) you need, e.g. next_capabilities=["report"], call this tool with just that, then
-        make the actual generate_report/generate_csv call on your very next turn."""
-        return (
-            "Noted - whatever you passed in next_capabilities is unlocked for your very next "
-            "tool call only. Make that call now."
-        )
 
     def generate_csv(self, file_id: str, name: Optional[str] = None) -> str:
         """Export an existing table artifact (from Tabular Agent's save() or a workspace table)
@@ -659,6 +703,11 @@ class OrchestratorTools(AskUserMixin):
         entry = self.catalog.entries.get(file_ref.file_id)
         if entry is None:
             raise ValueError(f"file_id '{file_ref.file_id}' not found in catalog")
+        if getattr(entry, "file_type", None) == "json":
+            raise ValueError(
+                f"file_id '{file_ref.file_id}' ('{entry.filename}') is a JSON file - "
+                "call invoke_json_agent instead of invoke_tabular_agent."
+            )
         if not is_tabular_output_ref(entry.output_ref):
             raise ValueError(
                 f"file_id '{file_ref.file_id}' ('{entry.filename}') has no queryable tabular "
@@ -667,6 +716,16 @@ class OrchestratorTools(AskUserMixin):
                 "it, and pass those to invoke_tabular_agent instead."
             )
         return TabularFileRef(file_id=entry.file_id, filename=entry.filename)
+
+    def _to_json_file_ref(self, file_ref) -> JsonFileRef:
+        entry = self.catalog.entries.get(file_ref.file_id)
+        if entry is None:
+            raise ValueError(f"file_id '{file_ref.file_id}' not found in catalog")
+        if getattr(entry, "file_type", None) != "json":
+            raise ValueError(
+                f"file_id '{file_ref.file_id}' ('{entry.filename}') has type '{entry.file_type}', not json."
+            )
+        return JsonFileRef(file_id=entry.file_id, filename=entry.filename)
 
     def _get_vector_store(self):
         if self._vector_store is None:
