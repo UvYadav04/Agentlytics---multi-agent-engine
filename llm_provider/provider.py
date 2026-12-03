@@ -2,7 +2,7 @@ import asyncio
 from weakref import WeakKeyDictionary
 
 from llm_provider import registry
-from llm_provider.fallback_client import FallbackChatCompletionClient
+from llm_provider.fallback_client import FallbackChatCompletionClient, clear_provider_cooldowns
 from llm_provider.langfuse_wrapper import LangfuseTracedChatCompletionClient
 from llm_provider.retry_client import RetryingChatCompletionClient
 from config import get_settings
@@ -12,8 +12,9 @@ _LOOP_CLIENT_CACHE: WeakKeyDictionary = WeakKeyDictionary()
 
 
 def clear_client_cache() -> None:
-    """Clear cached base LLM clients (primarily for tests)."""
+    """Clear cached base LLM clients and provider cooldowns (primarily for tests)."""
     _LOOP_CLIENT_CACHE.clear()
+    clear_provider_cooldowns()
 
 
 def _is_client_closed(client) -> bool:

@@ -1,4 +1,6 @@
+import math
 import re
+import time
 from dataclasses import dataclass
 from typing import Optional
 
@@ -9,6 +11,7 @@ class LLMErrorInfo:
     retryable: bool
     user_message: str
     retry_after_s: Optional[float] = None
+    retry_after_explicit: bool = False
 
 
 def _status_code(exc: Exception) -> Optional[int]:
@@ -20,19 +23,69 @@ def _status_code(exc: Exception) -> Optional[int]:
     return getattr(response, "status_code", None) if response is not None else None
 
 
+_DURATION_TOKEN_RE = re.compile(r"(\d+(?:\.\d+)?)\s*(ms|m|s)(?![a-zA-Z])", re.IGNORECASE)
+
+
+def _parse_duration_seconds(raw: object) -> Optional[float]:
+    if raw is None:
+        return None
+    text = str(raw).strip()
+    if not text:
+        return None
+    try:
+        num = float(text)
+        if not math.isfinite(num) or num < 0:
+            return None
+        # Header values > 1e9 are Unix epoch reset timestamps (seconds).
+        if num > 1_000_000_000:
+            return max(0.0, num - time.time())
+        return num
+    except ValueError:
+        pass
+
+    matches = list(_DURATION_TOKEN_RE.finditer(text))
+    if not matches:
+        return None
+    total = 0.0
+    for m in matches:
+        val = float(m.group(1))
+        unit = m.group(2).lower()
+        if unit == "ms":
+            total += val / 1000.0
+        elif unit == "m":
+            total += val * 60.0
+        else:
+            total += val
+    return total if math.isfinite(total) and total >= 0 else None
+
+
 def _retry_after_seconds(exc: Exception) -> Optional[float]:
     response = getattr(exc, "response", None)
     headers = getattr(response, "headers", None)
-    if not headers:
+    if not headers or not hasattr(headers, "get"):
         return None
-    for key in ("retry-after", "Retry-After"):
-        value = headers.get(key) if hasattr(headers, "get") else None
-        if value is None:
-            continue
-        try:
-            return float(value)
-        except (TypeError, ValueError):
-            return None
+
+    for key in ("retry-after-ms", "Retry-After-Ms"):
+        val = headers.get(key)
+        if val is not None:
+            try:
+                ms = float(val)
+                if math.isfinite(ms) and ms >= 0:
+                    return ms / 1000.0
+            except (TypeError, ValueError):
+                pass
+
+    for key in (
+        "retry-after",
+        "Retry-After",
+        "x-ratelimit-reset-requests",
+        "X-RateLimit-Reset-Requests",
+        "x-ratelimit-reset-tokens",
+        "X-RateLimit-Reset-Tokens",
+    ):
+        parsed = _parse_duration_seconds(headers.get(key))
+        if parsed is not None:
+            return parsed
     return None
 
 
@@ -52,12 +105,19 @@ def classify_llm_error(exc: Exception) -> LLMErrorInfo:
     )
     if "ratelimit" in name.lower() or status == 429 or "rate limit" in message or is_tpm_rate_limit:
         retry_sec = _retry_after_seconds(exc)
+        explicit = retry_sec is not None
         if retry_sec is None:
-            m = re.search(r"try again in (\d+(?:\.\d+)?)s?", message)
+            m = re.search(
+                r"(?:try again in|retry after|reset in)\s+((?:\d+(?:\.\d+)?\s*(?:ms|m|s)(?![a-zA-Z])\s*)+|\d+(?:\.\d+)?)",
+                message,
+            )
             if m:
-                retry_sec = float(m.group(1)) + 1.0
-            else:
-                retry_sec = 4.0
+                parsed = _parse_duration_seconds(m.group(1))
+                if parsed is not None:
+                    retry_sec = parsed + (0.5 if parsed < 1.0 else 1.0)
+                    explicit = True
+        if retry_sec is None:
+            retry_sec = 4.0
         return LLMErrorInfo(
             kind="rate_limit",
             retryable=True,
@@ -65,6 +125,7 @@ def classify_llm_error(exc: Exception) -> LLMErrorInfo:
                 f"The AI provider is temporarily rate-limited. Retrying automatically in {retry_sec:.1f}s."
             ),
             retry_after_s=retry_sec,
+            retry_after_explicit=explicit,
         )
 
     if status == 413 or "context_length_exceeded" in message or ("request too large" in message and not is_tpm_rate_limit):
