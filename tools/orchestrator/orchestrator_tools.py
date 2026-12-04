@@ -1,4 +1,5 @@
 from datetime import datetime, timezone
+import re
 from typing import Optional
 
 from rapidfuzz import fuzz
@@ -32,6 +33,12 @@ from tools.reporting.reporting_tools import ReportingTools
 from tools.tabular.models import FileRef as TabularFileRef
 from vectordb.chroma_store import ChromaVectorStore
 from vectordb.reranker import DeepInfraReranker
+
+
+_VIZ_OBJECTIVE_RE = re.compile(
+    r"\b(?:chart|plot|graph|visuali[sz]e|visuali[sz]ation|diagram|histogram|pie|heatmap|scatter|box\s*plot|timeline|bar\s+chart|line\s+chart)\b",
+    re.IGNORECASE,
+)
 
 
 def _normalize_assigned_files(assigned_files: list) -> list:
@@ -336,9 +343,10 @@ class OrchestratorTools(AskUserMixin):
 
         raw_files = getattr(result, "files_used", None) or [f.file_id for f in assigned_files]
         files_used = collapse_file_refs(raw_files)
-        self._record_agent_turn(
-            "tabular", objective, result.summary, files_used, self._tabular_artifacts_meta(result),
-        )
+        if not (_VIZ_OBJECTIVE_RE.search(objective or "") and not getattr(result, "charts", None)):
+            self._record_agent_turn(
+                "tabular", objective, result.summary, files_used, self._tabular_artifacts_meta(result),
+            )
 
         self.result_collector.add_tabular_findings(
             result, "invoke_tabular_agent", files_used,
@@ -392,14 +400,15 @@ class OrchestratorTools(AskUserMixin):
         )
 
         files_used = [f.file_id for f in assigned_files]
-        self._record_agent_turn(
-            "json",
-            objective,
-            result.summary,
-            files_used,
-            self._tabular_artifacts_meta(result),
-            executed=format_json_executed(getattr(result, "query_results", None)),
-        )
+        if not (_VIZ_OBJECTIVE_RE.search(objective or "") and not getattr(result, "charts", None)):
+            self._record_agent_turn(
+                "json",
+                objective,
+                result.summary,
+                files_used,
+                self._tabular_artifacts_meta(result),
+                executed=format_json_executed(getattr(result, "query_results", None)),
+            )
         self.result_collector.add_json_findings(result, "invoke_json_agent", files_used)
         self._record_event("json", objective, result)
         return result
@@ -458,14 +467,15 @@ class OrchestratorTools(AskUserMixin):
             ask_user=self.ask_user_callback,
         )
 
-        self._record_agent_turn(
-            "database",
-            objective,
-            result.summary,
-            [],
-            database_findings_artifacts(result),
-            executed=format_database_executed(getattr(result, "query_results", None)),
-        )
+        if not (_VIZ_OBJECTIVE_RE.search(objective or "") and not getattr(result, "charts", None)):
+            self._record_agent_turn(
+                "database",
+                objective,
+                result.summary,
+                [],
+                database_findings_artifacts(result),
+                executed=format_database_executed(getattr(result, "query_results", None)),
+            )
 
         self.result_collector.add_database_findings(
             result, "invoke_database_agent", connection_id or "unknown",
