@@ -8,13 +8,14 @@ from agents.document import DocumentAgent
 from agents.json import JsonAgent
 from agents.tabular import TabularAgent
 from agents.thread_context import (
+    collapse_file_refs,
     database_findings_artifacts,
     format_database_executed,
     format_json_executed,
 )
 from shared.services import DashboardService, FileSystemService, TableArtifactService, VisualizationService
 from tools.ask_user import AskUserMixin
-from tools.coercion import CoercedStrList
+from tools.coercion import CoercedFileIdList, ExactFileId, OptionalExactConnectionId
 from tools.database.connection_manager import ConnectionManager
 from tools.database.database_tools import match_connection_entry
 from sandbox.path_resolver import InvalidArtifactIdError, get_parquet_path, validate_segment
@@ -137,9 +138,9 @@ class OrchestratorTools(AskUserMixin):
         scored.sort(key=lambda x: x[0], reverse=True)
         return [entry for _, entry in scored[:max_results]]
 
-    def get_file_details(self, file_id: str):
-        """Fetch full catalog metadata for one already-known file_id, without re-running a full
-        list query."""
+    def get_file_details(self, file_id: ExactFileId):
+        """Fetch full catalog metadata for one already-known exact file_id, without re-running a
+        full list query."""
         entry = self.catalog.entries.get(file_id)
         if entry is None:
             raise ValueError(f"file_id '{file_id}' not found")
@@ -257,7 +258,7 @@ class OrchestratorTools(AskUserMixin):
     async def invoke_tabular_agent(
         self,
         objective: str,
-        assigned_files: CoercedStrList,
+        assigned_files: CoercedFileIdList,
         constraints: Optional[dict] = None,
         must_export: bool = False,
     ):
@@ -333,7 +334,8 @@ class OrchestratorTools(AskUserMixin):
                 )
             result.artifact_refs = valid_refs
 
-        files_used = [f.file_id for f in assigned_files]
+        raw_files = getattr(result, "files_used", None) or [f.file_id for f in assigned_files]
+        files_used = collapse_file_refs(raw_files)
         self._record_agent_turn(
             "tabular", objective, result.summary, files_used, self._tabular_artifacts_meta(result),
         )
@@ -347,7 +349,7 @@ class OrchestratorTools(AskUserMixin):
     async def invoke_json_agent(
         self,
         objective: str,
-        assigned_files: CoercedStrList,
+        assigned_files: CoercedFileIdList,
         constraints: Optional[dict] = None,
         must_export: bool = False,
     ):
@@ -410,7 +412,7 @@ class OrchestratorTools(AskUserMixin):
     async def invoke_database_agent(
         self,
         objective: str,
-        connection_id: Optional[str] = None,
+        connection_id: OptionalExactConnectionId = None,
         constraints: Optional[dict] = None,
     ) -> DatabaseFindings:
         """PRIMARY tool for all database operations: querying, fetching records, schema inspection,
@@ -422,15 +424,20 @@ class OrchestratorTools(AskUserMixin):
         - Wants to understand collections, tables, schemas, counts, or metrics from their database.
         - Explicitly asks to build or create a live/persistent dashboard on a connected database (the Database Agent first verifies the data exists before building the dashboard).
 
-        Provide the target connection_id (from Connected databases) and your analytical objective.
+        Provide the exact connection_id (from Connected databases, never the connection/database name) and your analytical objective.
         The Database Agent inspects schemas, writes and executes safe read-only queries or pipelines, and returns structured findings (and any created dashboards)."""
         constraints = constraints or {}
 
-        matched_conn = match_connection_entry(self.database_connections, connection_id)
-        if matched_conn is not None:
-            connection_id = matched_conn.get("connection_id")
-        elif connection_id and self.database_connections:
-            connection_id = None
+        if connection_id:
+            matched_conn = match_connection_entry(self.database_connections, connection_id)
+            if matched_conn is None and self.database_connections:
+                available_ids = [c.get("connection_id") for c in self.database_connections]
+                raise ValueError(
+                    f"connection_id '{connection_id}' not found. Exact connection_id required "
+                    f"(do not pass connection or database names); available: {available_ids}"
+                )
+            if matched_conn is not None:
+                connection_id = matched_conn.get("connection_id")
 
         connection_manager = self._get_connection_manager()
         agent = DatabaseAgent(
@@ -466,12 +473,12 @@ class OrchestratorTools(AskUserMixin):
         self._record_event("database", objective, result)
         return result
 
-    async def invoke_document_agent(self, objective: str, assigned_files: CoercedStrList, constraints: Optional[dict] = None):
+    async def invoke_document_agent(self, objective: str, assigned_files: CoercedFileIdList, constraints: Optional[dict] = None):
         """Delegate a TARGETED document question to the Document Agent, scoped only to the
-        given assigned_files. It runs its own RAG tool-calling loop (search, verify, table
-        discovery) in an isolated context and returns one compact DocumentFindings - you never
-        see its raw chunks. Use for a specific fact, quote, section-specific question, or
-        finding which tables exist in a document.
+        given exact file_ids in assigned_files (never pass filenames). It runs its own RAG
+        tool-calling loop (search, verify, table discovery) in an isolated context and returns
+        one compact DocumentFindings - you never see its raw chunks. Use for a specific fact,
+        quote, section-specific question, or finding which tables exist in a document.
 
         Do NOT use this for whole-document tasks (summarize, explain, executive summary, key
         takeaways, find anomalies/risks, extract action items, FAQ, insights) - use
@@ -488,7 +495,7 @@ class OrchestratorTools(AskUserMixin):
             objective, constraints, on_event=self.on_event, metadata_brief=metadata_brief,
             thread_context=self.thread_context, cancel_check=self.cancel_check, ask_user=self.ask_user_callback,
         )
-        files_used = [f.file_id for f in assigned_files]
+        files_used = getattr(result, "files_used", None) or [f.file_id for f in assigned_files]
         doc_artifacts = [
             {"id": ref, "kind": "table", "title": ""}
             for ref in (getattr(result, "artifact_refs", None) or [])
@@ -504,10 +511,11 @@ class OrchestratorTools(AskUserMixin):
     async def invoke_document_processor(
         self,
         objective: str,
-        assigned_files: CoercedStrList,
+        assigned_files: CoercedFileIdList,
         constraints: Optional[dict] = None,
     ):
-        """Deterministic whole-document analysis for PDF and text files ONLY.
+        """Deterministic whole-document analysis for PDF and text files ONLY (pass exact file_ids
+        in assigned_files, never filenames).
 
         NEVER use on CSV, Excel (.xlsx), parquet, or type=table files, and NEVER use when
         the user asks for a chart. Use instead of `invoke_document_agent` when the request
@@ -530,11 +538,11 @@ class OrchestratorTools(AskUserMixin):
     #     ...
     #     return result
 
-    def generate_csv(self, file_id: str, name: Optional[str] = None) -> str:
+    def generate_csv(self, file_id: ExactFileId, name: Optional[str] = None) -> str:
         """Export an existing table artifact (from Tabular Agent's save() or a workspace table)
         as a downloadable CSV file.
 
-        Only CSV export is supported (NOT .xlsx / Excel). Provide the source file_id and a
+        Only CSV export is supported (NOT .xlsx / Excel). Provide the exact source file_id and a
         short output name. Returns the generated CSV file path."""
         if self.reporting is None:
             raise RuntimeError("no storage configured, cannot generate files")
@@ -667,22 +675,8 @@ class OrchestratorTools(AskUserMixin):
             return file_id
 
         known = self._known_artifact_refs()
-        if not known:
-            return file_id
-
-        best_ref, best_score = None, 0.0
-        for ref in known:
-            score = fuzz.ratio(file_id, ref)
-            if score > best_score:
-                best_ref, best_score = ref, score
-
-        if best_ref is not None and best_score >= 90:
-            return best_ref
-
         raise ValueError(
-            f"file_id '{file_id}' does not exist and doesn't closely match any artifact this "
-            f"investigation has actually produced. Real file_ids so far: {known}. Copy one of "
-            "these exactly rather than retyping it."
+            f"file_id '{file_id}' does not exist. Use an exact file_id from: {known}."
         )
 
     def _resolve_chart_spec(self, raw) -> ChartSpec:

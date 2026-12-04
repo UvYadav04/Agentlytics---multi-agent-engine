@@ -183,11 +183,14 @@ class DatabaseAgent:
 
         constraints = constraints or {}
         conn_info = match_connection_entry(self.tools.available_connections, connection_id)
+        if connection_id and self.tools.available_connections and conn_info is None:
+            available_ids = [c.get("connection_id") for c in self.tools.available_connections]
+            raise ValueError(
+                f"connection_id '{connection_id}' not found. Exact connection_id required; "
+                f"available: {available_ids}"
+            )
         if conn_info is not None:
             connection_id = conn_info.get("connection_id") or connection_id
-        elif connection_id and self.tools.available_connections:
-            # Unrecognized raw reference across multiple connections: let the agent see the full connection list.
-            connection_id = None
 
         target_db_type = conn_info.get("db_type") if conn_info else None
         if not target_db_type and len(self.tools.available_connections) == 1:

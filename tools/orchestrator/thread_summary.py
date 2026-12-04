@@ -33,7 +33,7 @@ Assistant: {response}
 Reply in this exact format with all headers present:
 
 {summary_marker}
-1-2 ultra-short sentences stating what the user asked and the key findings, numbers, entities, or columns returned (keep exact numbers/names; no pleasantries).
+1-2 short lines (max ~200 chars) stating what happened and the key computed findings, numbers, entities, or columns returned. Do NOT write "User requested..." or "the assistant generated code..." filler; keep exact numbers/names.
 
 {artifacts_marker}
 {artifacts_instruction}

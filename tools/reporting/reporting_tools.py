@@ -261,7 +261,11 @@ class ReportingTools:
             label_col = spec.label_column or next(
                 (c for c in dataframe.columns if c not in numeric_cols), dataframe.columns[0]
             )
-            value_cols = spec.value_columns or numeric_cols[:5]
+            value_cols = (
+                spec.value_columns
+                or ([spec.value_column] if spec.value_column else [])
+                or numeric_cols[:5]
+            )
             rows = dataframe.head(50)
             labels = rows[label_col].astype(str).tolist()
             datasets = [
@@ -294,10 +298,14 @@ class ReportingTools:
             labels, datasets = cls._pivot_datasets(df, spec.time_column, spec.series_column, spec.value_column)
             y_label = spec.value_column
         else:
-            value_cols = spec.value_columns or [
-                c for c in df.columns
-                if c != spec.time_column and pd.api.types.is_numeric_dtype(df[c])
-            ][:5]
+            value_cols = (
+                spec.value_columns
+                or ([spec.value_column] if spec.value_column else [])
+                or [
+                    c for c in df.columns
+                    if c != spec.time_column and pd.api.types.is_numeric_dtype(df[c])
+                ][:5]
+            )
             if not value_cols:
                 raise ValueError(
                     "chart_type 'timeline' requires either value_columns, or "

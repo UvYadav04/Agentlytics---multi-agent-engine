@@ -196,6 +196,7 @@ class DocumentAgent:
             artifact_refs=table_refs,
             source_refs=[ref for ref in chunk_refs if ref in summary],
             follow_up_questions=follow_up_questions,
+            files_used=list(self.tools.used_file_ids),
         )
 
     @staticmethod

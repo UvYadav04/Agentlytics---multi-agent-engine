@@ -33,6 +33,7 @@ class TabularFindings:
     charts: list = field(default_factory=list)
     follow_up_questions: list = field(default_factory=list)
     dashboard_bundles: list = field(default_factory=list)
+    files_used: list = field(default_factory=list)
 
 
 @dataclass
@@ -41,6 +42,7 @@ class DocumentFindings:
     artifact_refs: list = field(default_factory=list)
     source_refs: list = field(default_factory=list)
     follow_up_questions: list = field(default_factory=list)
+    files_used: list = field(default_factory=list)
 
 
 @dataclass

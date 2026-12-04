@@ -233,6 +233,7 @@ class TabularAgent:
             summary = f"Computed and saved data table(s): {', '.join(self.tools.saved_artifacts.keys())}.{stdout_note}"
         elif not summary and self.tools.last_run_python_stdout:
             summary = f"Computed output from tabular script:\n{self.tools.last_run_python_stdout[:4000]}"
+        files_used = list(self.last_transform_file_ids or self.tools.last_transform_file_ids or [])
         return TabularFindings(
             summary=summary,
             artifact_refs=real_refs + chart_locations,
@@ -240,6 +241,7 @@ class TabularAgent:
             charts=list(self.tools.charts_created),
             follow_up_questions=follow_up_questions,
             dashboard_bundles=list(self.tools.dashboard_bundles_created),
+            files_used=files_used,
         )
 
     def _artifact_metadata(self, real_refs: list) -> dict:

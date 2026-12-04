@@ -2,16 +2,12 @@ import asyncio
 import json
 import logging
 import os
-import re
 import uuid
 from typing import Any, Optional
 
-from rapidfuzz import fuzz
-
-
-
 from shared.services import DashboardService, VisualizationService
 from tools.ask_user import AskUserMixin
+from tools.coercion import ExactConnectionId
 from tools.database.connection_manager import ConnectionManager
 
 try:
@@ -23,80 +19,20 @@ except Exception:
 logger = logging.getLogger("tools.database.database_tools")
 
 _MAX_BATCH_QUERIES = 10
-_CONN_ID_TAG_RE = re.compile(r"connection_id\s*=\s*([^\s,\]]+)", re.IGNORECASE)
-
-
-def _norm_label(value: Any) -> str:
-    return re.sub(r"[^a-z0-9]+", "", str(value or "").lower())
 
 
 def match_connection_entry(available_connections: list[dict], raw_ref: Optional[str]) -> Optional[dict]:
-    """Resolve a user/LLM-supplied connection_id, name, or database label to an authorized connection."""
+    """Match an exact connection_id to an authorized connection (no name or fuzzy fallback)."""
     conns = available_connections or []
     if not conns:
         return None
-    clean_id = str(raw_ref or "").strip().strip("'\"")
+    clean_id = str(raw_ref or "").strip()
     if not clean_id:
         return conns[0] if len(conns) == 1 else None
 
-    tag_match = _CONN_ID_TAG_RE.search(clean_id)
-    if tag_match:
-        clean_id = tag_match.group(1).strip().strip("'\"")
-
-    # 1. Exact connection_id match
     for c in conns:
         if c.get("connection_id") == clean_id:
             return c
-
-    # 2. Embedded full connection_id (>= 6 chars) inside a descriptive string
-    for c in conns:
-        cid = str(c.get("connection_id") or "")
-        if len(cid) >= 6 and cid in clean_id:
-            return c
-
-    # 3. Exact case-insensitive match on connection name or database name
-    lowered = clean_id.lower()
-    for field in ("name", "database"):
-        exact = [c for c in conns if c.get(field) and str(c[field]).strip().lower() == lowered]
-        if len(exact) == 1:
-            return exact[0]
-        if exact:
-            return exact[0]
-
-    # 4. Normalized alphanumeric match on name or database (e.g. "agentlytics_db" vs "agentlytics")
-    normed = _norm_label(clean_id)
-    if normed:
-        for field in ("name", "database"):
-            norm_matches = [c for c in conns if c.get(field) and _norm_label(c[field]) == normed]
-            if norm_matches:
-                return norm_matches[0]
-
-    # 5. Unambiguous prefix / substring match on connection_id
-    if len(clean_id) >= 4:
-        id_matches = [
-            c for c in conns
-            if (c.get("connection_id") or "").startswith(clean_id) or clean_id in (c.get("connection_id") or "")
-        ]
-        if len(id_matches) == 1:
-            return id_matches[0]
-
-    # 6. High-confidence fuzzy match against connection name / database
-    best_conn, best_score = None, 0.0
-    for c in conns:
-        for field in ("name", "database"):
-            val = str(c.get(field) or "")
-            if not val:
-                continue
-            score = fuzz.ratio(lowered, val.lower())
-            if score > best_score:
-                best_conn, best_score = c, score
-    if best_conn is not None and best_score >= 82:
-        return best_conn
-
-    # 7. Sole available connection fallback
-    if len(conns) == 1:
-        return conns[0]
-
     return None
 
 
@@ -148,31 +84,27 @@ class DatabaseTools(AskUserMixin):
         ]
 
     async def _resolve_adapter(self, connection_id: str):
-        clean_id = (connection_id or "").strip().strip("'\"")
-        matched = match_connection_entry(self.available_connections, clean_id)
-        target_id = matched.get("connection_id") if matched and matched.get("connection_id") else clean_id
-        if target_id != clean_id:
-            logger.info("Resolved connection reference '%s' -> '%s'", clean_id, target_id)
-        try:
-            return await self.connection_manager.get_adapter(target_id)
-        except LookupError as exc:
-            if target_id != clean_id and clean_id:
-                try:
-                    return await self.connection_manager.get_adapter(clean_id)
-                except LookupError:
-                    pass
-            if self.available_connections:
+        clean_id = (connection_id or "").strip()
+        if not clean_id:
+            raise LookupError("connection_id is required and must be an exact connection_id.")
+        if self.available_connections:
+            matched = match_connection_entry(self.available_connections, clean_id)
+            if matched is None:
                 choices = ", ".join(
-                    f"{c.get('name')} (database={c.get('database')}, db_type={c.get('db_type')}, connection_id={c.get('connection_id')})"
+                    f"{c.get('connection_id')} ({c.get('name')}, db_type={c.get('db_type')})"
                     for c in self.available_connections[:10]
                 )
-                raise LookupError(f"{exc} Available connections: {choices}") from exc
-            raise
+                raise LookupError(
+                    f"connection_id '{clean_id}' not found. Exact connection_id required. "
+                    f"Available connection_ids: {choices}"
+                )
+            return await self.connection_manager.get_adapter(matched["connection_id"])
+        return await self.connection_manager.get_adapter(clean_id)
 
     @trace_tool(name="inspect_database_schema", component="tool.database.inspect_schema", step_type="database")
     async def inspect_schema(
         self,
-        connection_id: str,
+        connection_id: ExactConnectionId,
         table_or_collection: Optional[str] = None,
         table: Optional[str] = None,
         collection: Optional[str] = None,
@@ -229,7 +161,7 @@ class DatabaseTools(AskUserMixin):
         return res
 
     @trace_tool(name="execute_database_query", component="tool.database.execute_query", step_type="database")
-    async def execute_query(self, connection_id: str, query: Any) -> dict[str, Any]:
+    async def execute_query(self, connection_id: ExactConnectionId, query: Any) -> dict[str, Any]:
         """
         Execute one query OR a batch list of read-only queries against an authorized database connection.
 
@@ -385,7 +317,7 @@ class DatabaseTools(AskUserMixin):
 
     @trace_tool(name="propose_visualization", component="tool.database.propose_visualization")
     def propose_visualization(
-        self, connection_id: str, chart_type: str, title: str, x_axis: str, y_axis: str,
+        self, connection_id: ExactConnectionId, chart_type: str, title: str, x_axis: str, y_axis: str,
         category: Optional[str] = None,
     ) -> dict[str, Any]:
         """
@@ -482,7 +414,7 @@ class DatabaseTools(AskUserMixin):
         }
 
     @trace_tool(name="build_live_dashboard", component="tool.database.build_live_dashboard")
-    async def build_live_dashboard(self, connection_id: str, request: str) -> dict[str, Any]:
+    async def build_live_dashboard(self, connection_id: ExactConnectionId, request: str) -> dict[str, Any]:
         """
         Build a persistent LIVE dashboard with real-time charts on one of the user's connected databases (PostgreSQL or MongoDB).
         Use ONLY when the user explicitly asks to build or create a dashboard, AND only AFTER you have

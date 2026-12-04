@@ -15,6 +15,7 @@ from ingestion.file_types.json.utils import register_json_into_engine, safe_sql_
 from sandbox.path_resolver import get_json_manifest_path, get_json_path, new_artifact_id
 from shared.services import TableArtifactService, VisualizationService
 from tools.ask_user import AskUserMixin
+from tools.coercion import OptionalExactFileId
 
 try:
     from monitoring.wrappers.tools import trace_tool
@@ -168,6 +169,11 @@ class JsonTools(AskUserMixin):
 
     def get_schema_context(self, file_id: Optional[str] = None) -> str:
         """Build the enhanced JSONFlux schema context: describe_tables() + authoritative DuckDB schema()."""
+        if file_id and file_id not in self.assigned_files:
+            raise ValueError(
+                f"file_id '{file_id}' is not assigned to this agent. "
+                f"Use an exact file_id from: {list(self.assigned_files.keys())}"
+            )
         eng = self.engine
 
         selected_tables = [
@@ -175,7 +181,7 @@ class JsonTools(AskUserMixin):
             for tname, meta in self.table_metadata.items()
             if not file_id or meta.get("file_id") == file_id
         ]
-        if not selected_tables:
+        if not selected_tables and not file_id:
             selected_tables = list(self.table_metadata.items())
 
         selected_fids = list(dict.fromkeys(meta.get("file_id") for _, meta in selected_tables if meta.get("file_id")))
@@ -213,7 +219,7 @@ class JsonTools(AskUserMixin):
         return "\n".join(lines)
 
     @trace_tool(name="inspect_json_schema", component="tool.json.inspect_json_schema")
-    def inspect_json_schema(self, file_id: Optional[str] = None) -> dict[str, Any]:
+    def inspect_json_schema(self, file_id: OptionalExactFileId = None) -> dict[str, Any]:
         """Inspect registered JSON tables, nested structures, enums, and authoritative DuckDB types."""
         schema_context = self.get_schema_context(file_id=file_id)
         tables = [

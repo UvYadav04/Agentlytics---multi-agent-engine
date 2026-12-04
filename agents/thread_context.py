@@ -1,7 +1,26 @@
 import json
+import re
 
-_LEGACY_RESPONSE_MAX_CHARS = 400
+_LEGACY_RESPONSE_MAX_CHARS = 240
+_TURN_SUMMARY_MAX_CHARS = 240
 _MAX_EXECUTED_QUERY_CHARS = 240
+_SYNTHETIC_TABLE_SUFFIX_RE = re.compile(r"^([0-9a-f]{8,})_table_\d+$")
+
+
+def collapse_file_refs(file_ids: list | None) -> list[str]:
+    """Collapse synthetic child sheet IDs (`<parent_id>_table_N`) to unique parent file_ids."""
+    collapsed: list[str] = []
+    seen: set[str] = set()
+    for raw in file_ids or []:
+        fid = str(raw or "").strip()
+        if not fid:
+            continue
+        match = _SYNTHETIC_TABLE_SUFFIX_RE.match(fid)
+        canonical = match.group(1) if match else fid
+        if canonical not in seen:
+            seen.add(canonical)
+            collapsed.append(canonical)
+    return collapsed
 
 
 def format_database_executed(query_results: list[dict] | None) -> str:
@@ -119,15 +138,19 @@ def thread_context_brief(thread_context: dict | None, agent: str = "orchestrator
             turn_summary = (turn.get("summary") or "").strip()
             if not turn_summary:
                 turn_summary = _compact_text(turn.get("response", ""), _LEGACY_RESPONSE_MAX_CHARS)
-            entry = f"- Query {idx}: {turn.get('query', '')} -> {turn_summary}"
+            if not turn_summary:
+                turn_summary = _compact_text(turn.get("query", ""), _TURN_SUMMARY_MAX_CHARS)
+            else:
+                turn_summary = _compact_text(turn_summary, _TURN_SUMMARY_MAX_CHARS)
+            entry = f"- Query {idx}: {turn_summary}"
             executed = (turn.get("executed") or "").strip()
             if executed:
                 entry += f" | executed: {executed}"
-            files_used = turn.get("files_used") or []
+            files_used = collapse_file_refs(turn.get("files_used") or [])
             artifacts_created = turn.get("artifacts_created") or []
             if files_used:
                 has_per_turn_attribution = True
-                entry += f" | files: {', '.join(str(f) for f in files_used)}"
+                entry += f" | files: {', '.join(files_used)}"
             if artifacts_created:
                 has_per_turn_attribution = True
                 entry += f" | artifacts: {'; '.join(_format_artifact(a) for a in artifacts_created)}"

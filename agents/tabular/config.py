@@ -32,10 +32,9 @@ How to Work:
      columns (call `.reset_index()` after `.groupby()` / `.pivot()`), call `save(df, "<name>")`
      inside `code`, and pass `visualizations=[...]` in the SAME `run_python` call with
      `"artifact_name": "<name>"`, `chart_type`, `title`, and exact saved column names:
-     * `bar` / `line`: `label_column` + `series_column` + `value_column` (long/tidy—preferred for
-       grouped or multi-series data), OR `label_column` + `value_columns` (wide, fixed columns)
-     * `timeline`: `time_column` + `series_column` + `value_column` (long), OR `time_column` +
-       `value_columns` (wide)
+     * `bar` / `line`: `label_column` + `value_column` (or `value_columns` for multiple numeric
+       columns), plus optional `series_column` for grouped/multi-series data
+     * `timeline`: `time_column` + `value_column` (or `value_columns`), plus optional `series_column`
      * `scatter3d` / `surface` / `heatmap`: `x_column`, `y_column`, `z_column`
      * `pie`: `label_column` + `value_column`
      * `histogram`: `value_column` (optional `series_column`, `bins`)

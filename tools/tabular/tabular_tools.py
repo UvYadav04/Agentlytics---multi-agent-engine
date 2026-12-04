@@ -10,7 +10,12 @@ from typing import Optional
 from sandbox.path_resolver import get_parquet_path, get_table_path, new_artifact_id
 from shared.services import DashboardService, FileSystemService, TableArtifactService, VisualizationService
 from tools.ask_user import AskUserMixin
-from tools.coercion import CoercedDictList, CoercedList, CoercedStrList
+from tools.coercion import (
+    CoercedDictList,
+    ExactFileId,
+    OptionalCoercedColumnList,
+    OptionalCoercedFileIdList,
+)
 from tools.reporting.models import ChartSpec
 from tools.reporting.reporting_tools import ReportingTools
 from tools.tabular.duckdb_utils import connect, register_view, run_query
@@ -219,7 +224,7 @@ class TabularTools(AskUserMixin):
     async def run_python(
         self,
         code: str,
-        file_ids: Optional[CoercedStrList] = None,
+        file_ids: OptionalCoercedFileIdList = None,
         visualizations: Optional[CoercedDictList] = None,
         dashboard_title: Optional[str] = None,
     ) -> dict:
@@ -228,7 +233,7 @@ class TabularTools(AskUserMixin):
         Parameters:
         - code: Self-contained script using preloaded globals (`dfs[table_name]`, `sql(query)`,
           `describe(df)`, `preview(df)`, `save(df, name)`). Only `pd`, `np`, and `duckdb` are available.
-        - file_ids: Exact `file_id`s to mount in `dfs`.
+        - file_ids: Exact `file_id`s (never filenames) to mount in `dfs`.
         - visualizations (optional): List of chart specs (`artifact_name` matching `save(df, name)`,
           `chart_type`, `title`, and column fields per system prompt) generated automatically after `code`.
         - dashboard_title (optional): ONLY set if the user explicitly asked for a live dashboard
@@ -537,11 +542,11 @@ class TabularTools(AskUserMixin):
     @trace_tool(name="propose_visualization", component="tool.tabular.propose_visualization")
     def propose_visualization(
         self,
-        file_id: str,
+        file_id: ExactFileId,
         chart_type: str,
         title: str,
         label_column: Optional[str] = None,
-        value_columns: Optional[CoercedStrList] = None,
+        value_columns: OptionalCoercedColumnList = None,
         time_column: Optional[str] = None,
         series_column: Optional[str] = None,
         value_column: Optional[str] = None,
@@ -586,6 +591,52 @@ class TabularTools(AskUserMixin):
             return res.get("dashboard", res)
         return {"status": "error", "error": "visualizations list must be provided."}
 
+    @staticmethod
+    def _normalize_chart_columns(
+        chart_type: str,
+        label_column: Optional[str],
+        value_columns: Optional[list],
+        time_column: Optional[str],
+        series_column: Optional[str],
+        value_column: Optional[str],
+        x_column: Optional[str],
+        y_column: Optional[str],
+    ) -> tuple:
+        """Normalize singular/plural value columns and common axis aliases across chart types."""
+        if isinstance(value_columns, str):
+            value_columns = [value_columns]
+        elif value_columns is not None:
+            value_columns = list(value_columns)
+
+        if chart_type == "timeline" and not time_column and label_column:
+            time_column, label_column = label_column, None
+        elif chart_type in ("bar", "line") and not label_column and time_column:
+            label_column, time_column = time_column, None
+
+        if chart_type in ("bar", "line", "pie"):
+            if not label_column and x_column:
+                label_column, x_column = x_column, None
+            if not value_column and not value_columns and y_column:
+                value_column, y_column = y_column, None
+        elif chart_type == "timeline":
+            if not time_column and x_column:
+                time_column, x_column = x_column, None
+            if not value_column and not value_columns and y_column:
+                value_column, y_column = y_column, None
+
+        if chart_type in ("bar", "line", "timeline"):
+            if series_column:
+                if not value_column and value_columns and len(value_columns) == 1:
+                    value_column, value_columns = value_columns[0], None
+            else:
+                if not value_columns and value_column:
+                    value_columns, value_column = [value_column], None
+        elif chart_type in ("pie", "histogram", "box"):
+            if not value_column and value_columns and len(value_columns) == 1:
+                value_column, value_columns = value_columns[0], None
+
+        return label_column, value_columns, time_column, series_column, value_column, x_column, y_column
+
     def _validate_chart_request(self, raw) -> tuple:
         if not isinstance(raw, dict):
             return None, f"each visualization request must be an object/dict, got {type(raw).__name__}"
@@ -612,6 +663,18 @@ class TabularTools(AskUserMixin):
                 f"chart_type {chart_type!r} is not supported - choose one of "
                 f"{sorted(self._VALID_CHART_TYPES)}."
             )
+
+        (
+            label_column,
+            value_columns,
+            time_column,
+            series_column,
+            value_column,
+            x_column,
+            y_column,
+        ) = self._normalize_chart_columns(
+            chart_type, label_column, value_columns, time_column, series_column, value_column, x_column, y_column,
+        )
 
         entry = self.saved_artifacts.get(file_id)
         if entry is None:
@@ -716,7 +779,7 @@ class TabularTools(AskUserMixin):
                 )
         return None
 
-    def inspect_schema(self, file_id: str) -> SchemaInfo:
+    def inspect_schema(self, file_id: ExactFileId) -> SchemaInfo:
         self._check_assigned(file_id)
         table = self._table(file_id)
 
@@ -745,7 +808,7 @@ class TabularTools(AskUserMixin):
             "likely_key_columns": likely_keys,
         }
 
-    def sample_rows(self, file_id: str, n: int = 5) -> list:
+    def sample_rows(self, file_id: ExactFileId, n: int = 5) -> list:
         self._check_assigned(file_id)
         n = min(n, 50)
         table = self._table(file_id)
@@ -878,7 +941,7 @@ class TabularTools(AskUserMixin):
         op = metric.get("op") or metric.get("type")
         return MetricSpec(column=metric["column"], op=op, alias=metric.get("alias"))
 
-    def describe_column(self, file_id: str, column: str) -> ColumnProfile:
+    def describe_column(self, file_id: ExactFileId, column: str) -> ColumnProfile:
         self._check_assigned(file_id)
         table = self._table(file_id)
         quoted_col = self._quote_ident(column)
