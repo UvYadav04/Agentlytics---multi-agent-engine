@@ -28,10 +28,13 @@ How to Work:
      assuming exact spelling.
 
 2. Generating Charts & Dashboards (inside that SAME `run_python` call):
-   - When a chart or visualization is requested, build the aggregated DataFrame with regular
-     columns (call `.reset_index()` after `.groupby()` / `.pivot()`), call `save(df, "<name>")`
-     inside `code`, and pass `visualizations=[...]` in the SAME `run_python` call with
-     `"artifact_name": "<name>"`, `chart_type`, `title`, and exact saved column names:
+   - `Prior tabular queries` never provide rendered charts, and the underlying files may have
+     changed—for every chart request, always execute `run_python` again, compute fresh values,
+     call `save(df, "<name>")`, and create the chart in this run.
+   - Build the aggregated DataFrame with regular columns (call `.reset_index()` after
+     `.groupby()` / `.pivot()`), call `save(df, "<name>")` inside `code`, and pass
+     `visualizations=[...]` in the SAME `run_python` call with `"artifact_name": "<name>"`,
+     `chart_type`, `title`, and exact saved column names:
      * `bar` / `line`: `label_column` + `value_column` (or `value_columns` for multiple numeric
        columns), plus optional `series_column` for grouped/multi-series data
      * `timeline`: `time_column` + `value_column` (or `value_columns`), plus optional `series_column`

@@ -39,10 +39,11 @@ How to Work:
    - Pass `save_as="<name>"` only when a downloadable CSV/export was explicitly requested.
 
 2. Create charts when requested:
-   - `query_json` only returns rows—it does not render a chart, and `Prior json queries` never
-     contains rendered charts you can reuse.
-   - Whenever a chart is requested, run `query_json` first so rows are loaded in this run, then
-     call `create_visualization` (or `propose_visualization`) using the exact column names returned.
+   - `query_json` only returns rows—it does not render a chart. `Prior json queries` never
+     contains rendered charts you can reuse, and the underlying files may have changed.
+   - Whenever a chart is requested, always run `query_json` again so fresh rows are loaded in
+     this run, then call `create_visualization` (or `propose_visualization`) using the exact
+     column names returned.
    - Only say a chart was created after the visualization tool returns `"created"` or `"accepted"`.
 
 3. Answer from real results:
