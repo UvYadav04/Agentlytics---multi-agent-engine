@@ -367,9 +367,10 @@ class TabularTools(AskUserMixin):
             elif self.saved_artifacts:
                 result["guidance"] = (
                     f"Internal Parquet staging table(s) saved: {list(self.saved_artifacts.keys())} "
-                    "(for create_visualizations or orchestrator generate_csv only - NOT .xlsx/.csv and NOT user-downloadable). "
+                    "(internal staging only - NOT .xlsx/.csv and NOT user-downloadable). "
                     "If a chart was requested, call create_visualizations now with the saved file_id. "
-                    "Do NOT call run_python again, and never claim you created an .xlsx or downloadable file."
+                    "Otherwise formulate your final plain-language answer using the computed values; "
+                    "do NOT call run_python again or claim you created a downloadable file."
                 )
             else:
                 result["guidance"] = (

@@ -258,15 +258,20 @@ class JsonTools(AskUserMixin):
             "preview": preview,
         }
         self.saved_artifacts[artifact_id] = meta
+        if self.table_service is not None:
+            self.table_service.register_artifact(artifact_id, meta, self.workspace_id)
         return meta
 
     @trace_tool(name="query_json", component="tool.json.query_json")
     async def query_json(self, sql: str, save_as: Optional[str] = None) -> dict[str, Any]:
         """Execute a read-only DuckDB SQL query against the registered JSON tables via jsonflux.
 
+        Non-empty query results are automatically staged as an internal Parquet table and return
+        an `artifact_file_id`.
+
         Parameters:
         - sql: Raw DuckDB SQL SELECT query (supports dot notation, UNNEST, list_contains, CTEs, window functions).
-        - save_as: Optional short name if the result should be staged as an internal Parquet table for CSV export.
+        - save_as: Optional short name prefix for the staged internal Parquet artifact.
         """
         if self.query_count >= self.max_query_calls:
             return {
@@ -292,7 +297,7 @@ class JsonTools(AskUserMixin):
             self.last_query_rows = list(preview_rows)
             self.last_query_columns = list(columns)
 
-            artifact_meta = self._save_query_artifact(all_rows, save_as) if save_as else None
+            artifact_meta = self._save_query_artifact(all_rows, save_as or "query_result") if all_rows else None
 
             self.query_history.append(
                 {

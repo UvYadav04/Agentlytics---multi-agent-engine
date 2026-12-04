@@ -184,6 +184,7 @@ class OrchestratorTools(AskUserMixin):
 
     @staticmethod
     def _tabular_artifacts_meta(findings) -> list[dict]:
+        """Extract durable artifacts (charts, dashboards) for cross-turn memory; omit ephemeral staging tables."""
         items: list[dict] = []
         seen: set[str] = set()
         for chart in getattr(findings, "charts", None) or []:
@@ -197,16 +198,6 @@ class OrchestratorTools(AskUserMixin):
                 if bid and bid not in seen:
                     seen.add(bid)
                     items.append({"id": bid, "kind": "dashboard", "title": bundle.get("title") or "Live dashboard"})
-        chart_locs = {c.get("location") for c in (getattr(findings, "charts", None) or []) if isinstance(c, dict)}
-        meta_map = getattr(findings, "artifact_metadata", None) or {}
-        for ref in getattr(findings, "artifact_refs", None) or []:
-            if ref in chart_locs or ref in seen:
-                continue
-            seen.add(ref)
-            meta = meta_map.get(ref) or {}
-            cols = meta.get("columns") or []
-            title = f"{meta.get('row_count', '?')} rows" + (f" ({', '.join(cols[:6])})" if cols else "")
-            items.append({"id": ref, "kind": "table", "title": title})
         return items
 
     def _record_agent_turn(
@@ -267,7 +258,6 @@ class OrchestratorTools(AskUserMixin):
         objective: str,
         assigned_files: CoercedFileIdList,
         constraints: Optional[dict] = None,
-        must_export: bool = False,
     ):
         """Delegate structured data analysis to the Tabular Agent.
 
@@ -275,13 +265,10 @@ class OrchestratorTools(AskUserMixin):
             (overview/summary, filtering, aggregation, joins, calculations, or charts). Pass
             csv/parquet/table file_ids or a parent PDF/workbook file_id that lists `tables=...`
             (its extracted tables will be expanded automatically).
-            Returns compact findings, not raw data or code.
+            Returns compact findings plus staged `artifact_refs` (from `save()`).
 
-            Leave `must_export=False` for analysis, calculations, and chart requests—never export
-            or generate CSV files unless the user explicitly requested a CSV/file export.
-            Only set `must_export=True` when the user explicitly asked to download/export a CSV.
-            Note: Tabular Agent's `save()` ONLY stages an internal Parquet table (`artifact_refs`),
-            NOT a user-downloadable CSV or `.xlsx` file.
+            Never export or write CSV files inside the Tabular Agent—`save()` stages an internal
+            Parquet table (`artifact_refs`), NOT a user-downloadable CSV or `.xlsx` file.
             If the objective calls for a chart, Tabular Agent generates it directly via
             `run_python(visualizations=...)` / `create_visualizations` and lists it in `charts`."""
         constraints = constraints or {}
@@ -312,17 +299,8 @@ class OrchestratorTools(AskUserMixin):
             dashboard_service=self.dashboard_service,
         )
 
-        effective_objective = objective
-        if must_export:
-            effective_objective += (
-                "\n\nThis result MUST be staged as an internal Parquet table: call save(df, name) "
-                "inside run_python so its real file_id is recorded in artifact_refs. Do NOT claim "
-                "save() created an .xlsx, .csv, or downloadable file - the orchestrator handles "
-                "user-facing CSV export separately."
-            )
-
         result = await agent.run(
-            effective_objective, constraints, on_event=self.on_event, thread_context=self.thread_context,
+            objective, constraints, on_event=self.on_event, thread_context=self.thread_context,
             cancel_check=self.cancel_check, ask_user=self.ask_user_callback,
         )
 
@@ -330,16 +308,10 @@ class OrchestratorTools(AskUserMixin):
             self._last_transform_script = agent.last_transform_script
             self._last_tabular_file_ids = agent.last_transform_file_ids
 
-        if must_export:
-            valid_refs = [ref for ref in result.artifact_refs if isinstance(ref, str) and _looks_like_file_id(ref)]
-            if not valid_refs and not result.charts:
-                raise RuntimeError(
-                    "invoke_tabular_agent was called with must_export=True but the Tabular "
-                    "Agent did not return a real file_id (it likely never called save(), or "
-                    "fabricated a placeholder artifact_ref). Retry with an objective that "
-                    "explicitly tells it to call save(df, name) inside run_python."
-                )
-            result.artifact_refs = valid_refs
+        result.artifact_refs = [
+            ref for ref in result.artifact_refs
+            if isinstance(ref, str) and (ref in {c.get("location") for c in (result.charts or []) if isinstance(c, dict)} or _looks_like_file_id(ref))
+        ]
 
         raw_files = getattr(result, "files_used", None) or [f.file_id for f in assigned_files]
         files_used = collapse_file_refs(raw_files)
@@ -359,15 +331,13 @@ class OrchestratorTools(AskUserMixin):
         objective: str,
         assigned_files: CoercedFileIdList,
         constraints: Optional[dict] = None,
-        must_export: bool = False,
     ):
         """Delegate JSON data analysis to the JSON Agent (powered by jsonflux + gpt-oss-120b).
 
         Use for ALL tasks on type=json files: schema inspection, filtering, nested dot-notation
         queries, array unnesting, aggregations, calculations, and charts. Pass all relevant
-        type=json file_ids in one call.
-
-        Set `must_export=True` ONLY when the user explicitly asked to download/export a CSV."""
+        type=json file_ids in one call. Non-empty query results are automatically staged as
+        internal Parquet `artifact_refs`."""
         constraints = constraints or {}
         assigned_files = _normalize_assigned_files(assigned_files)
         self.state.selected_files.extend(f.file_id for f in assigned_files)
@@ -383,15 +353,8 @@ class OrchestratorTools(AskUserMixin):
             file_service=self.file_service,
         )
 
-        effective_objective = objective
-        if must_export:
-            effective_objective += (
-                "\n\nThis result MUST be staged as an internal Parquet table for CSV export: pass "
-                "save_as='<short_name>' to query_json so its real artifact_file_id is returned."
-            )
-
         result = await agent.run(
-            effective_objective,
+            objective,
             constraints,
             on_event=self.on_event,
             thread_context=self.thread_context,

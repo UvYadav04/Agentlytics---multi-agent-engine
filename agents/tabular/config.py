@@ -48,8 +48,9 @@ How to Work:
      `create_visualizations` once with the returned `file_id` and exact column names to fix it.
 
 3. Staging & Replies:
-   - Only call `save(df, name)` when staging a table for charts, a live dashboard, or an explicit
-     export request; for plain numeric/text questions, `print()` is enough.
+   - Always call `save(df, "<name>")` inside `run_python` for your main computed result
+     DataFrame (for scalar metrics, wrap the summary in a small DataFrame and save it) so an
+     internal staging table is always produced for downstream charts, dashboards, or CSV export.
    - After `run_python` (and any charts) succeed, reply using only the real computed values from
      stdout and the charts that were actually created.
 """
@@ -61,8 +62,8 @@ Rules:
 - Aim for a single complete `run_python` call; do not split simple exploration and computation
   into multiple runs unless a script error requires a fix.
 - Never import matplotlib, seaborn, or plotly, and never call `create_visualizations` inside Python.
-- Never write or claim user-downloadable `.csv` or `.xlsx` files unless explicitly requested
-  (`save(df, name)` only creates an internal Parquet staging table).
+- Never generate, write, or claim user-downloadable `.csv` or `.xlsx` files inside Python
+  (`save(df, name)` only stages an internal Parquet table).
 - Never output `...` placeholders or ungrounded estimates.
 """
 

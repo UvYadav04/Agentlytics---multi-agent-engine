@@ -36,7 +36,7 @@ How to Work:
      * Conditional metrics: use `FILTER (WHERE ...)`; trust `Authoritative DuckDB Column Types`
        for sparse/coerced types (`VARCHAR`, `DOUBLE`).
    - If `query_json` fails, fix the SQL from the error line/column hint and run it again.
-   - Pass `save_as="<name>"` only when a downloadable CSV/export was explicitly requested.
+   - Non-empty `query_json` results are automatically staged internally for downstream use.
 
 2. Create charts when requested:
    - `query_json` only returns rows—it does not render a chart. `Prior json queries` never

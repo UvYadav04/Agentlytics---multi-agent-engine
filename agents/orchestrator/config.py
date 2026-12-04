@@ -61,12 +61,13 @@ _DELIVERABLES_WORKFLOW = """
 
 _CSV_EXPORT_GUIDANCE = """   - CSV Exports (`generate_csv`): Only downloadable `.csv` is supported (`.xlsx`/Excel export is
      not supported—state that plainly if asked). When the user explicitly requests a file/CSV export,
-     call the data agent with `must_export=True` to stage a real `artifact_ref`, then call
+     ask the data agent to compute the data (do NOT tell it to write or export a `.csv` file
+     itself—the agent automatically stages an internal table `artifact_ref`), then call
      `generate_csv` on that `artifact_ref`.
 """
 
-_NO_CSV_GUIDANCE = """   - No Unrequested Exports: Keep `must_export=False`—for regular analysis and charts, the data
-     agent call is complete on its own without generating CSV/spreadsheet files.
+_NO_CSV_GUIDANCE = """   - No Unrequested Exports: For regular analysis and charts, the data agent call is complete on
+     its own—do NOT generate, request, or export CSV or spreadsheet files.
 """
 
 _REPORT_GUIDANCE = """   - Written Reports (`generate_report`): Use when the user asks for a formal report, memo, or
