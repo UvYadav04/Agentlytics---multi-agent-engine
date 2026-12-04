@@ -15,6 +15,7 @@ from agents.thread_context import (
     format_json_executed,
 )
 from shared.services import DashboardService, FileSystemService, TableArtifactService, VisualizationService
+from llm_provider.harmony import contains_harmony_tokens
 from tools.ask_user import AskUserMixin
 from tools.coercion import CoercedFileIdList, ExactFileId, OptionalExactConnectionId
 from tools.database.connection_manager import ConnectionManager
@@ -209,6 +210,8 @@ class OrchestratorTools(AskUserMixin):
         created_artifacts: list[dict],
         executed: Optional[str] = None,
     ) -> None:
+        if contains_harmony_tokens(summary):
+            return
         if isinstance(self.thread_context, dict):
             raw_recent = self.thread_context.get("recent_turns")
             if isinstance(raw_recent, dict):

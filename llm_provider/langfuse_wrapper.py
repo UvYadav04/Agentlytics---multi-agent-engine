@@ -14,6 +14,7 @@ from autogen_core.models import (
 from autogen_core.tools import Tool, ToolSchema
 
 from shared.observability import get_langfuse_client, get_meter
+from llm_provider.harmony import recover_harmony_tool_calls
 
 try:
     from monitoring.pricing import calculate_cost as _calculate_cost
@@ -161,10 +162,11 @@ class LangfuseTracedChatCompletionClient(ChatCompletionClient):
                                  extra_create_args={}, cancellation_token=None) -> CreateResult:
         langfuse = _get_langfuse()
         if langfuse is None:
-            return await self._inner.create(
+            result = await self._inner.create(
                 messages, tools=tools, tool_choice=tool_choice, json_output=json_output,
                 extra_create_args=extra_create_args, cancellation_token=cancellation_token,
             )
+            return recover_harmony_tool_calls(result, tools)
 
         start = time.monotonic()
         generation = langfuse.start_observation(
@@ -183,6 +185,7 @@ class LangfuseTracedChatCompletionClient(ChatCompletionClient):
                 messages, tools=tools, tool_choice=tool_choice, json_output=json_output,
                 extra_create_args=extra_create_args, cancellation_token=cancellation_token,
             )
+            result = recover_harmony_tool_calls(result, tools)
         except Exception as exc:
             generation.update(level="ERROR", status_message=str(exc))
             raise

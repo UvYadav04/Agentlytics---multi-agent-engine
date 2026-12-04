@@ -14,6 +14,7 @@ from autogen_core.models import (
 from autogen_core.tools import Tool, ToolSchema
 
 from llm_provider.errors import classify_llm_error
+from llm_provider.harmony import recover_harmony_tool_calls
 
 logger = logging.getLogger("llm_provider.retry")
 
@@ -42,10 +43,11 @@ class RetryingChatCompletionClient(ChatCompletionClient):
         last_exc = None
         for attempt in range(1, self._max_attempts + 1):
             try:
-                return await self._inner.create(
+                result = await self._inner.create(
                     messages, tools=tools, tool_choice=tool_choice, json_output=json_output,
                     extra_create_args=extra_create_args, cancellation_token=cancellation_token,
                 )
+                return recover_harmony_tool_calls(result, tools)
             except Exception as exc:
                 last_exc = exc
                 info = classify_llm_error(exc)

@@ -162,6 +162,13 @@ def classify_llm_error(exc: Exception) -> LLMErrorInfo:
             user_message="Had trouble reaching the AI provider - retrying automatically.",
         )
 
+    if name == "HarmonyToolCallLeakError":
+        return LLMErrorInfo(
+            kind="malformed_tool_call",
+            retryable=True,
+            user_message="The AI model returned a malformed tool call - retrying automatically.",
+        )
+
     if status is not None and status >= 500:
         return LLMErrorInfo(
             kind="server",
