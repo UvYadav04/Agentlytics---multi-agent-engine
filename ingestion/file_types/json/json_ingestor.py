@@ -3,7 +3,11 @@ import shutil
 from typing import Callable, Optional
 
 from ingestion.file_types.base import BaseIngestor
-from ingestion.file_types.json.utils import decode_json_file, preprocess_and_persist_json, profile_json_file
+from ingestion.file_types.json.utils import (
+    preprocess_and_persist_json,
+    profile_json_file,
+    validate_json_file,
+)
 from ingestion.models import IngestionResult
 from sandbox.path_resolver import get_json_manifest_path, get_json_path, get_json_table_path
 
@@ -12,13 +16,8 @@ class JSONIngestor(BaseIngestor):
     """Ingests JSON/NDJSON files via jsonflux lossless schema profiling and preprocessed Parquet storage."""
 
     def validate(self, file_path: str) -> bool:
-        if not os.path.isfile(file_path) or os.path.getsize(file_path) == 0:
-            return False
         try:
-            decoded, _ = decode_json_file(file_path)
-            if isinstance(decoded, (list, dict)):
-                return len(decoded) > 0
-            return False
+            return validate_json_file(file_path)
         except Exception:
             return False
 

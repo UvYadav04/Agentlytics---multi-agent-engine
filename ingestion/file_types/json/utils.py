@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import gc
 import json
 import os
 import re
@@ -29,6 +30,59 @@ def safe_sql_identifier(name: str, fallback: str = "data") -> str:
     return cleaned
 
 
+def _iter_ndjson_records(file_path: str) -> list[Any]:
+    records: list[Any] = []
+    with open(file_path, "rb") as f:
+        for line in f:
+            stripped = line.strip()
+            if stripped:
+                records.append(msgspec.json.decode(stripped))
+    return records
+
+
+def validate_json_file(file_path: str) -> bool:
+    """Validate that a file is a non-empty JSON object/array or NDJSON stream."""
+    if not os.path.isfile(file_path) or os.path.getsize(file_path) == 0:
+        return False
+
+    with open(file_path, "rb") as f:
+        first_byte = b""
+        while True:
+            chunk = f.read(4096)
+            if not chunk:
+                break
+            stripped = chunk.lstrip()
+            if stripped:
+                first_byte = stripped[:1]
+                break
+    if first_byte not in (b"{", b"["):
+        return False
+
+    raw = Path(file_path).read_bytes()
+    try:
+        decoded = msgspec.json.decode(raw)
+        del raw
+        ok = isinstance(decoded, (list, dict)) and len(decoded) > 0
+        del decoded
+        return ok
+    except msgspec.DecodeError:
+        del raw
+
+    # NDJSON fallback: stream line-by-line without holding the whole raw buffer or decoded list.
+    count = 0
+    try:
+        with open(file_path, "rb") as f:
+            for line in f:
+                stripped = line.strip()
+                if not stripped:
+                    continue
+                msgspec.json.decode(stripped)
+                count += 1
+        return count > 1
+    except msgspec.DecodeError:
+        return False
+
+
 def decode_json_file(file_path: str) -> tuple[Any, bool]:
     """Decode a JSON or NDJSON file via msgspec.
 
@@ -39,18 +93,18 @@ def decode_json_file(file_path: str) -> tuple[Any, bool]:
 
     raw = Path(file_path).read_bytes()
     try:
-        return msgspec.json.decode(raw), False
+        decoded = msgspec.json.decode(raw)
+        del raw
+        return decoded, False
     except msgspec.DecodeError as first_err:
-        # Fallback: check for NDJSON / JSON-lines (one JSON value per non-empty line).
-        lines = [line.strip() for line in raw.splitlines() if line.strip()]
-        if len(lines) > 1:
-            records = []
-            try:
-                for line in lines:
-                    records.append(msgspec.json.decode(line))
+        del raw
+        # Fallback: stream NDJSON / JSON-lines without holding both raw bytes and records in RAM.
+        try:
+            records = _iter_ndjson_records(file_path)
+            if len(records) > 1:
                 return records, True
-            except msgspec.DecodeError:
-                pass
+        except msgspec.DecodeError:
+            pass
         raise ValueError(f"Invalid JSON: {first_err}") from first_err
 
 
@@ -120,12 +174,15 @@ def register_json_into_engine(
     *,
     default_table: str = "data",
     table_prefix: str = "",
+    decoded: Any = None,
+    is_ndjson: bool | None = None,
 ) -> list[dict[str, Any]]:
-    """Decode and register all discovered tables of `file_path` into `engine`.
+    """Decode (if not already provided) and register all discovered tables of `file_path` into `engine`.
 
     Returns metadata dicts for each registered table.
     """
-    decoded, is_ndjson = decode_json_file(file_path)
+    if decoded is None or is_ndjson is None:
+        decoded, is_ndjson = decode_json_file(file_path)
     targets = discover_json_tables(decoded, default_table=default_table, table_prefix=table_prefix)
 
     # QueryEngine.register accepts either a file path or in-memory Python data (for NDJSON).
@@ -167,11 +224,20 @@ def profile_json_file(file_path: str, default_table: str = "data") -> dict[str, 
     if isinstance(decoded, dict) and len(decoded) == 0:
         raise ValueError("JSON object is empty")
 
+    top_level_type = "ndjson" if is_ndjson else ("list" if isinstance(decoded, list) else "dict")
     with QueryEngine(sample_scan_limit=None) as engine:
-        tables = register_json_into_engine(engine, file_path, default_table=default_table)
+        tables = register_json_into_engine(
+            engine, file_path, default_table=default_table, decoded=decoded, is_ndjson=is_ndjson,
+        )
+        if not is_ndjson:
+            del decoded
+            decoded = None
+            gc.collect()
         describe_ctx = engine.describe_tables()
 
-    return _build_profile_dict(file_path, decoded, is_ndjson, tables, describe_ctx, default_table)
+    return _build_profile_dict(
+        file_path, decoded, is_ndjson, tables, describe_ctx, default_table, top_level_type=top_level_type,
+    )
 
 
 def _build_profile_dict(
@@ -181,6 +247,8 @@ def _build_profile_dict(
     tables: list[dict[str, Any]],
     describe_ctx: str,
     default_table: str = "data",
+    *,
+    top_level_type: str | None = None,
 ) -> dict[str, Any]:
     primary = max(tables, key=lambda t: t["row_count"]) if tables else {
         "table_name": default_table,
@@ -205,9 +273,9 @@ def _build_profile_dict(
             "total_size_bytes": getattr(sr, "total_size_bytes", None),
         }
 
-    top_level_type = "ndjson" if is_ndjson else ("list" if isinstance(decoded, list) else "dict")
+    resolved_top_type = top_level_type or ("ndjson" if is_ndjson else ("list" if isinstance(decoded, list) else "dict"))
     return {
-        "top_level_type": top_level_type,
+        "top_level_type": resolved_top_type,
         "is_ndjson": is_ndjson,
         "primary_table": primary["table_name"],
         "row_count": primary["row_count"],
@@ -235,9 +303,16 @@ def preprocess_and_persist_json(
     if isinstance(decoded, dict) and len(decoded) == 0:
         raise ValueError("JSON object is empty")
 
+    top_level_type = "ndjson" if is_ndjson else ("list" if isinstance(decoded, list) else "dict")
     os.makedirs(os.path.dirname(manifest_path), exist_ok=True)
     with QueryEngine(sample_scan_limit=None) as engine:
-        tables = register_json_into_engine(engine, file_path, default_table=default_table)
+        tables = register_json_into_engine(
+            engine, file_path, default_table=default_table, decoded=decoded, is_ndjson=is_ndjson,
+        )
+        if not is_ndjson:
+            del decoded
+            decoded = None
+            gc.collect()
         describe_ctx = engine.describe_tables()
 
         persisted_tables: list[dict[str, Any]] = []
@@ -247,6 +322,7 @@ def preprocess_and_persist_json(
             os.makedirs(os.path.dirname(pq_path), exist_ok=True)
             arrow_tbl = engine.query_arrow(f"SELECT * FROM {tname}")
             pq.write_table(arrow_tbl, pq_path)
+            del arrow_tbl
             persisted_tables.append({**meta, "parquet_path": pq_path})
 
     manifest = {
@@ -254,7 +330,9 @@ def preprocess_and_persist_json(
         "tables": persisted_tables,
     }
     Path(manifest_path).write_text(json.dumps(manifest, indent=2), encoding="utf-8")
-    return _build_profile_dict(file_path, decoded, is_ndjson, persisted_tables, describe_ctx, default_table)
+    return _build_profile_dict(
+        file_path, decoded, is_ndjson, persisted_tables, describe_ctx, default_table, top_level_type=top_level_type,
+    )
 
 
 # Backwards-compatible helpers (in case any legacy caller imports them)

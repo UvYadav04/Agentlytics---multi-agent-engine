@@ -1,3 +1,5 @@
+import codecs
+import os
 import uuid
 from typing import Callable, Optional
 
@@ -16,13 +18,27 @@ class TXTIngestor(BaseIngestor):
         self.errors = []
 
     def validate(self, file_path: str) -> bool:
+        if not os.path.isfile(file_path) or os.path.getsize(file_path) == 0:
+            self.errors = ["file does not exist or is empty"]
+            return False
         try:
-            document, errors = convert_document(file_path)
-            self.errors = errors
-            if not document.export_to_text().strip():
-                self.errors = self.errors or ["file contains no readable text"]
-                return False
-            return True
+            decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+            with open(file_path, "rb") as f:
+                while True:
+                    chunk = f.read(65536)
+                    if not chunk:
+                        break
+                    if b"\x00" in chunk:
+                        self.errors = ["file appears to be binary, not plain text"]
+                        return False
+                    if decoder.decode(chunk).strip():
+                        self.errors = []
+                        return True
+            if decoder.decode(b"", final=True).strip():
+                self.errors = []
+                return True
+            self.errors = ["file contains no readable text"]
+            return False
         except Exception as exc:
             self.errors = [str(exc)]
             return False
@@ -41,6 +57,7 @@ class TXTIngestor(BaseIngestor):
             if self.vector_store is None:
                 raise RuntimeError("no vector store provided")
 
+            char_count = len(document.export_to_text())
             chunks = self.chunker.chunk_document(document)
             chunk_records = [
                 ChunkRecord(
@@ -52,6 +69,7 @@ class TXTIngestor(BaseIngestor):
                 )
                 for chunk in chunks
             ]
+            del document, chunks
 
             if chunk_records:
                 try:
@@ -74,7 +92,7 @@ class TXTIngestor(BaseIngestor):
                 workspace_id=workspace_id,
                 status=status,
                 output_ref=f"workspace_{workspace_id}",
-                schema_summary={"char_count": len(document.export_to_text())},
+                schema_summary={"char_count": char_count},
                 chunk_count=len(chunk_records),
                 errors=errors,
             )

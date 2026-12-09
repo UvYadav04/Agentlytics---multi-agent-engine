@@ -77,14 +77,18 @@ class SingleTableIngestor(BaseIngestor):
                 raise RuntimeError("no storage backend provided")
 
             self.storage.write(df, f"{workspace_id}/{file_id}.parquet")
+            columns = list(df.columns)
+            dtypes = infer_dtypes(df)
+            row_count = len(df)
+            del df
 
             return IngestionResult(
                 file_id=file_id,
                 workspace_id=workspace_id,
                 status="success",
                 output_ref=file_id,
-                schema_summary={"columns": list(df.columns), "dtypes": infer_dtypes(df)},
-                row_count=len(df),
+                schema_summary={"columns": columns, "dtypes": dtypes},
+                row_count=row_count,
             )
         except Exception as exc:
             return IngestionResult(
