@@ -1,7 +1,55 @@
+import datetime
+import math
 from abc import ABC, abstractmethod
 from typing import Any
 
 import pandas as pd
+
+
+def _is_null_scalar(value: Any) -> bool:
+    if value is None or value is pd.NA or value is pd.NaT:
+        return True
+    return type(value) is float and math.isnan(value)
+
+
+def normalize_mixed_object_columns(df: pd.DataFrame) -> pd.DataFrame:
+    """Coerce mixed-type object columns so PyArrow Parquet conversion does not fail."""
+    object_cols = [col for col in df.columns if df[col].dtype == object]
+    if not object_cols:
+        return df
+
+    updates: dict[Any, Any] = {}
+    for col in object_cols:
+        series = df[col]
+        seen_types: set[type] = set()
+        for value in series:
+            if _is_null_scalar(value):
+                continue
+            seen_types.add(type(value))
+            if len(seen_types) > 2:
+                break
+
+        if len(seen_types) <= 1:
+            continue
+
+        if seen_types == {int, float}:
+            updates[col] = pd.to_numeric(series)
+        elif seen_types == {datetime.date, datetime.datetime}:
+            updates[col] = pd.to_datetime(series)
+        else:
+            updates[col] = pd.Series(
+                [None if _is_null_scalar(v) else str(v) for v in series],
+                index=df.index,
+                dtype=object,
+            )
+
+    if not updates:
+        return df
+
+    df = df.copy(deep=False)
+    for col, new_col in updates.items():
+        df[col] = new_col
+    return df
 
 
 def dedupe_columns(df: pd.DataFrame) -> pd.DataFrame:

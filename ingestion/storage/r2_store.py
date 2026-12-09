@@ -2,7 +2,7 @@ import io
 
 import pandas as pd
 
-from ingestion.storage.base import BaseObjectStore, dedupe_columns
+from ingestion.storage.base import BaseObjectStore, dedupe_columns, normalize_mixed_object_columns
 
 
 class R2ParquetStore(BaseObjectStore):
@@ -15,7 +15,7 @@ class R2ParquetStore(BaseObjectStore):
         return f"{self.prefix}/{path}"
 
     def write(self, data: pd.DataFrame, path: str) -> str:
-        data = dedupe_columns(data)
+        data = normalize_mixed_object_columns(dedupe_columns(data))
         key = self._key(path)
         buffer = io.BytesIO()
         data.to_parquet(buffer, index=False)
